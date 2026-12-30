@@ -29,6 +29,9 @@ jobs:
       - run: bash tool/wasm/testdata/build.sh
       - run: go build ./...
       - run: go test -tags=storage -race -count=1 -timeout=8m ./...
+        env:
+          # Keep the cleanup service alive across cold image pulls.
+          RYUK_RECONNECTION_TIMEOUT: 2m
 
   quality:
     runs-on: ubuntu-latest

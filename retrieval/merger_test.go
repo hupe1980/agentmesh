@@ -185,5 +185,53 @@ func TestMergerRetriever_StopOnFirstError(t *testing.T) {
 	require.ErrorIs(t, err, boom)
 	require.False(t, errors.Is(err, context.Canceled))
 	require.Nil(t, docs)
-	require.LessOrEqual(t, called.Load(), int32(1))
+	require.Zero(t, called.Load())
+}
+
+func TestMergerRetriever_PreservesFailureDuringSiblingCancellation(t *testing.T) {
+	boom := errors.New("provider failed")
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	r := NewMergerRetriever([]Retriever{
+		retrieverFunc(func(ctx context.Context, _ string) ([]Document, error) {
+			close(started)
+			<-ctx.Done()
+			close(stopped)
+			return nil, ctx.Err()
+		}),
+		retrieverFunc(func(context.Context, string) ([]Document, error) {
+			<-started
+			return nil, boom
+		}),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	docs, err := r.Retrieve(ctx, "query")
+	require.ErrorIs(t, err, boom)
+	require.NotErrorIs(t, err, context.Canceled)
+	require.Nil(t, docs)
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("returned before sibling stopped")
+	}
+}
+
+func TestMergerRetriever_ZeroLimitRunsSequentially(t *testing.T) {
+	var order []string
+	var active atomic.Bool
+	makeStep := func(name string) Retriever {
+		return retrieverFunc(func(context.Context, string) ([]Document, error) {
+			if active.Swap(true) {
+				return nil, errors.New("overlapping calls")
+			}
+			defer active.Store(false)
+			order = append(order, name)
+			return nil, nil
+		})
+	}
+	r := NewMergerRetriever([]Retriever{makeStep("a"), nil, makeStep("b")}, WithMergerMaxParallel(0))
+	_, err := r.Retrieve(t.Context(), "query")
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "b"}, order)
 }

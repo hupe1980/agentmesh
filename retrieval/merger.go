@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 )
 
 // MergerRetrieverOptions holds the options for the MergerRetriever.
@@ -60,137 +61,58 @@ func NewMergerRetriever(retrievers []Retriever, optFns ...func(o *MergerRetrieve
 	}
 }
 
-// Retrieve fetches documents from the retrievers in parallel and merges the results.
-//
-//nolint:gocyclo // Parallel retrieval and merging requires handling multiple strategies
+// Retrieve merges successful results in retriever order. Fail-fast mode waits
+// for running calls to finish and returns the error that cancelled the group.
 func (r *MergerRetriever) Retrieve(ctx context.Context, query string) ([]Document, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
-	stopOnFirst := r.opts.StopOnFirstError
-
-	type retrieverJob struct {
-		idx  int
-		retr Retriever
-	}
-
-	jobs := make([]retrieverJob, 0, len(r.retrievers))
-	for idx, retr := range r.retrievers {
-		if retr == nil {
-			continue
-		}
-
-		jobs = append(jobs, retrieverJob{idx: idx, retr: retr})
-	}
-
-	if len(jobs) == 0 {
-		return nil, nil
-	}
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	type jobResult struct {
-		idx  int
+	type result struct {
 		docs []Document
 		err  error
 	}
-
-	resultsCh := make(chan jobResult, len(jobs))
-
-	var sem chan struct{}
-	if r.opts.MaxParallel > 0 && r.opts.MaxParallel < uint(len(jobs)) {
-		sem = make(chan struct{}, r.opts.MaxParallel)
-	}
-
-	var wg sync.WaitGroup
-
-	for _, job := range jobs {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-
-		wg.Add(1)
-		go func(j retrieverJob) {
-			defer wg.Done()
-
-			if sem != nil {
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-ctx.Done():
-					resultsCh <- jobResult{idx: j.idx, err: ctx.Err()}
+	results := make([]result, len(r.retrievers))
+	workers := min(max(r.opts.MaxParallel, 1), uint(len(results)))
+	var next atomic.Uint64
+	var group sync.WaitGroup
+	for range workers {
+		group.Go(func() {
+			for ctx.Err() == nil {
+				i := next.Add(1) - 1
+				if i >= uint64(len(results)) {
 					return
 				}
-			}
-
-			if err := ctx.Err(); err != nil {
-				resultsCh <- jobResult{idx: j.idx, err: err}
-				return
-			}
-
-			docs, err := j.retr.Retrieve(ctx, query)
-			if stopOnFirst && err != nil {
-				cancel()
-			}
-
-			resultsCh <- jobResult{idx: j.idx, docs: docs, err: err}
-		}(job)
-	}
-
-	go func() {
-		wg.Wait()
-		close(resultsCh)
-	}()
-
-	var (
-		errs          []error
-		stopTriggered bool
-	)
-
-	docsByIdx := make(map[int][]Document, len(jobs))
-
-	for res := range resultsCh {
-		if res.err != nil {
-			if stopOnFirst {
-				if !stopTriggered {
-					stopTriggered = true
-					errs = append(errs, res.err)
-					cancel()
+				retriever := r.retrievers[i]
+				if retriever == nil {
+					continue
 				}
-
-				continue
+				docs, err := retriever.Retrieve(ctx, query)
+				if err != nil && r.opts.StopOnFirstError {
+					cancel(err)
+					return
+				}
+				results[i] = result{docs, err}
 			}
-
-			errs = append(errs, res.err)
-
-			continue
-		}
-
-		if len(res.docs) > 0 {
-			docsByIdx[res.idx] = res.docs
-		}
+		})
+	}
+	group.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
 	}
 
 	var merged []Document
-	for _, job := range jobs {
-		if docs := docsByIdx[job.idx]; len(docs) > 0 {
-			merged = append(merged, docs...)
+	var errs []error
+	for _, res := range results {
+		if res.err != nil {
+			errs = append(errs, res.err)
+			continue
 		}
+		merged = append(merged, res.docs...)
 	}
-
-	joinedErr := errors.Join(errs...)
-
-	if stopTriggered {
-		return nil, joinedErr
-	}
-
-	if len(merged) == 0 {
-		return nil, joinedErr
-	}
-
-	return merged, joinedErr
+	return merged, errors.Join(errs...)
 }
 
 // Compile-time check to ensure MergerRetriever implements Retriever.
