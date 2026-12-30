@@ -4,7 +4,7 @@ A missing target fails validation. The later examples compare reachability and c
 checks. A loop can be intentional in an agent, so choose validation rules and an
 execution limit together. The printed validation failures are expected.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/graph_validation

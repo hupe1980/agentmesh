@@ -232,7 +232,7 @@ func TestStore_Add_WithNamespace(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	assert.Equal(t, "test-namespace", capturedObjects[0].Properties.(map[string]any)["namespace"])
+	assert.Equal(t, "am1746573742d6e616d657370616365", capturedObjects[0].Properties.(map[string]any)["agentmeshScope"])
 }
 
 func TestStore_Add_Error(t *testing.T) {
@@ -292,10 +292,11 @@ func TestStore_Search(t *testing.T) {
 					"Get": map[string]any{
 						"Document": []any{
 							map[string]any{
-								"content":   "Hello world",
-								"docID":     "doc1",
-								"timestamp": float64(1234567890),
-								"metadata":  "{}",
+								"content":        "Hello world",
+								"docID":          "doc1",
+								"agentmeshScope": "am1",
+								"timestamp":      float64(1234567890),
+								"metadata":       "{}",
 								"_additional": map[string]any{
 									"id":       "uuid-1",
 									"distance": 0.1,
@@ -327,13 +328,15 @@ func TestStore_Search_WithMinScore(t *testing.T) {
 					"Get": map[string]any{
 						"Document": []any{
 							map[string]any{
-								"docID": "doc1",
+								"docID":          "doc1",
+								"agentmeshScope": "am1",
 								"_additional": map[string]any{
 									"distance": 0.05, // score = 0.95
 								},
 							},
 							map[string]any{
-								"docID": "doc2",
+								"docID":          "doc2",
+								"agentmeshScope": "am1",
 								"_additional": map[string]any{
 									"distance": 0.5, // score = 0.5
 								},
@@ -595,22 +598,6 @@ func TestToWeaviateDistance(t *testing.T) {
 	}
 }
 
-func TestEncodeMetadata(t *testing.T) {
-	result := encodeMetadata(map[string]any{
-		"key": "value",
-	})
-	assert.Contains(t, result, `"key"`)
-	assert.Contains(t, result, `"value"`)
-}
-
-func TestDecodeMetadata(t *testing.T) {
-	result := decodeMetadata("{}")
-	assert.Nil(t, result)
-
-	result = decodeMetadata("")
-	assert.Nil(t, result)
-}
-
 func TestStore_SearchHybrid(t *testing.T) {
 	client := &mockClient{
 		graphQLHybridQueryFunc: func(ctx context.Context, className string, fields []graphql.Field, query string, vector []float32, alpha float32, limit int, where *filters.WhereBuilder) (*models.GraphQLResponse, error) {
@@ -624,9 +611,10 @@ func TestStore_SearchHybrid(t *testing.T) {
 					"Get": map[string]any{
 						"Document": []any{
 							map[string]any{
-								"content":   "Test content",
-								"docID":     "doc1",
-								"namespace": "",
+								"content":        "Test content",
+								"docID":          "doc1",
+								"agentmeshScope": "am1",
+
 								"timestamp": float64(1234567890),
 								"metadata":  "{}",
 								"_additional": map[string]any{
@@ -652,6 +640,7 @@ func TestStore_SearchHybrid(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Len(t, results, 1)
+	require.InDelta(t, .95, results[0].Score, .001)
 	assert.Equal(t, "doc1", results[0].ID)
 }
 
@@ -753,7 +742,6 @@ func TestHybridSearchOptions_Normalize(t *testing.T) {
 	opts.Normalize()
 
 	assert.Equal(t, 10, opts.K) // Default K
-	assert.Equal(t, vectorstore.FusionRRF, opts.FusionAlgorithm)
 
 	// Test clamping
 	opts2 := vectorstore.HybridSearchOptions{Alpha: -0.5}
@@ -763,4 +751,42 @@ func TestHybridSearchOptions_Normalize(t *testing.T) {
 	opts3 := vectorstore.HybridSearchOptions{Alpha: 1.5}
 	opts3.Normalize()
 	assert.Equal(t, 1.0, opts3.Alpha)
+}
+
+func TestRemoteScope(t *testing.T) {
+	var writes, deletes []string
+	client := &mockClient{
+		batchObjectsFunc: func(_ context.Context, p []*models.Object) ([]models.ObjectsGetResponse, error) {
+			writes = append(writes, string(p[0].ID))
+			return []models.ObjectsGetResponse{{}}, nil
+		},
+		deleteObjectFunc: func(_ context.Context, _ string, id string) error { deletes = append(deletes, id); return nil },
+	}
+	s := NewFromClient(client)
+	for _, n := range []string{"", "ns"} {
+		require.NoError(t, s.Add(t.Context(), []vectorstore.Document{{ID: "id", Embedding: []float32{1, 2}}}, func(o *vectorstore.AddOptions) { o.Namespace = n }))
+		require.NoError(t, s.Delete(t.Context(), []string{"id"}, n))
+	}
+	require.Equal(t, writes, deletes)
+	require.NotEqual(t, writes[0], writes[1])
+}
+
+func TestRemoteFilter(t *testing.T) {
+	s := NewFromClient(nil)
+	opts := vectorstore.SearchOptions{Filter: vectorstore.Eq("tenant", "A")}
+	_, err := s.Search(t.Context(), []float32{1, 2}, opts)
+	require.ErrorIs(t, err, errors.ErrUnsupported)
+	_, err = s.SearchHybrid(t.Context(), "x", []float32{1, 2}, vectorstore.HybridSearchOptions{SearchOptions: opts})
+	require.ErrorIs(t, err, errors.ErrUnsupported)
+	require.ErrorIs(t, s.Add(t.Context(), []vectorstore.Document{{ID: "id"}}, func(o *vectorstore.AddOptions) { o.Upsert = false }), errors.ErrUnsupported)
+}
+
+func TestRemoteMismatchedScope(t *testing.T) {
+	s := NewFromClient(&mockClient{})
+	for _, props := range []map[string]any{{"docID": "id"}, {"docID": "id", "agentmeshScope": "am161"}} {
+		resp := &models.GraphQLResponse{Data: map[string]models.JSONObject{"Get": map[string]any{"Document": []any{props}}}}
+		docs, err := s.parseSearchResults(resp, vectorstore.SearchOptions{})
+		require.Error(t, err)
+		require.Empty(t, docs)
+	}
 }

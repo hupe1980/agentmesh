@@ -32,8 +32,15 @@ const (
 	EventInterrupt EventType = "interrupt"
 )
 
+// ReviewStatus is the bounded, non-sensitive projection of an interrupt.
+type ReviewStatus struct {
+	Durable bool `json:"durable"`
+}
+
 // RunEvents is an insertion-ordered snapshot of a run's retained events.
 type RunEvents struct {
+	Review    *ReviewStatus    `json:"review,omitempty"`
+	Truncated bool             `json:"truncated,omitempty"`
 	RunID     string           `json:"id"`
 	Events    []ExecutionEvent `json:"events"`
 	StartTime time.Time        `json:"start_time"`
@@ -46,11 +53,16 @@ type RunEvents struct {
 // Only internal records use wrapped storage. Reads return a contiguous copy.
 type eventRing struct {
 	RunEvents
-	head int
+	head          int
+	latestAttempt uint64
 }
 
 func (r *eventRing) snapshot() *RunEvents {
 	out := r.RunEvents
+	if r.Review != nil {
+		review := *r.Review
+		out.Review = &review
+	}
 	out.Events = make([]ExecutionEvent, len(r.Events))
 	n := copy(out.Events, r.Events[r.head:])
 	copy(out.Events[n:], r.Events[:r.head])
@@ -97,6 +109,15 @@ func (es *EventStore) Append(event ExecutionEvent) error {
 	es.mu.Lock()
 	defer es.mu.Unlock()
 	run := es.ensureRun(event.RunID, "")
+	if event.Attempt > 0 && event.Attempt < run.latestAttempt {
+		return nil
+	}
+	if event.Type == EventGraphStart || event.Type == EventResume || event.Type == EventInterrupt {
+		run.latestAttempt = max(run.latestAttempt, event.Attempt)
+	}
+	if len(run.Events) >= es.maxSize {
+		run.Truncated = true
+	}
 	if run.StartTime.IsZero() {
 		run.StartTime = event.Timestamp
 	}
@@ -108,25 +129,39 @@ func (es *EventStore) Append(event ExecutionEvent) error {
 		run.head = (run.head + 1) % es.maxSize
 	}
 
-	// Update run status based on event type
+	run.transition(event)
+	return nil
+}
+
+func (r *eventRing) transition(event ExecutionEvent) {
 	switch event.Type {
+	case EventGraphStart, EventResume:
+		r.Status = StatusRunning
+		r.EndTime = nil
+	case EventInterrupt:
+		durable, _ := event.Payload.Metadata["durable"].(bool)
+		r.Review = &ReviewStatus{Durable: durable}
+		r.Status = StatusPaused
+		r.EndTime = nil
 	case EventNodeComplete:
 		if event.Payload.Error != "" {
-			run.Status = StatusFailed
+			r.Status = StatusFailed
 			now := time.Now()
-			run.EndTime = &now
+			r.EndTime = &now
 		}
 	case EventNodeError, EventGraphError:
-		run.Status = StatusFailed
+		r.Status = StatusFailed
 		now := time.Now()
-		run.EndTime = &now
+		r.EndTime = &now
 	case EventGraphComplete:
-		run.Status = StatusCompleted
+		r.Status = StatusCompleted
 		now := time.Now()
-		run.EndTime = &now
+		r.EndTime = &now
 	}
 
-	return nil
+	if r.Status != StatusPaused {
+		r.Review = nil
+	}
 }
 
 // GetEvents retrieves events for a specific run starting from a superstep
@@ -228,6 +263,10 @@ func (es *EventStore) UpdateRunStatus(runID string, status RunStatus) error {
 	}
 
 	run.Status = status
+	if status != StatusPaused {
+		run.Review = nil
+	}
+	run.EndTime = nil
 	if status == StatusCompleted || status == StatusFailed {
 		now := time.Now()
 		run.EndTime = &now

@@ -111,38 +111,7 @@ func TestS3VectorsStore_Namespaces(t *testing.T) {
 		s3vectors.WithDimensions(4),
 	)
 	defer store.Close()
-
-	// Add documents to different namespaces
-	docs1 := []vectorstore.Document{
-		{ID: "ns1-doc1", Content: "Namespace 1 doc", Embedding: []float32{0.1, 0.2, 0.3, 0.4}},
-	}
-	docs2 := []vectorstore.Document{
-		{ID: "ns2-doc1", Content: "Namespace 2 doc", Embedding: []float32{0.5, 0.6, 0.7, 0.8}},
-	}
-
-	err = store.Add(ctx, docs1, func(o *vectorstore.AddOptions) { o.Namespace = "namespace1" })
-	require.NoError(t, err)
-
-	err = store.Add(ctx, docs2, func(o *vectorstore.AddOptions) { o.Namespace = "namespace2" })
-	require.NoError(t, err)
-
-	// Wait for indexing
-	time.Sleep(2 * time.Second)
-
-	// Search in namespace1
-	results, err := store.Search(ctx, []float32{0.1, 0.2, 0.3, 0.4}, vectorstore.SearchOptions{
-		K:         5,
-		Namespace: "namespace1",
-	})
-	require.NoError(t, err)
-	assert.GreaterOrEqual(t, len(results), 1)
-
-	// Clean up
-	err = store.Delete(ctx, []string{"ns1-doc1"}, "namespace1")
-	require.NoError(t, err)
-
-	err = store.Delete(ctx, []string{"ns2-doc1"}, "namespace2")
-	require.NoError(t, err)
+	checkRemoteNamespaces(t, ctx, store, 4)
 }
 
 // TestS3VectorsStore_IndexOperations tests index management.

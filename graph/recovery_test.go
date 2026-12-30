@@ -20,7 +20,7 @@ func TestDecisionIsScopedToOneOccurrence(t *testing.T) {
 	g, err := graph.New().Node("write", func(context.Context, graph.Scope) (*graph.Command, error) {
 		calls.Add(1)
 		return graph.To("write")
-	}, "write").Start("write").InterruptBefore("write").WithCheckpointer(store, "job").Build()
+	}, "write").Start("write").InterruptBefore("write").WithWorkflow("test", 1).WithCheckpointer(store, "job").Build()
 	require.NoError(t, err)
 	var pause *graph.InterruptError
 	_, err = graph.Collect(g.Run(ctx, nil))
@@ -47,7 +47,7 @@ func TestDecisionIsScopedToOneOccurrence(t *testing.T) {
 	}
 	_, err = graph.Collect(g.Resume(ctx, "job", graph.WithCheckpoint(origin), graph.WithApproval(first, "write", approve)))
 	require.Error(t, err)
-	_, err = graph.Collect(g.Resume(ctx, "job", graph.WithApproval(pause.PauseID, "write", approve), graph.WithStateUpdates(map[string]any{})))
+	_, err = graph.Collect(g.Resume(ctx, "job", graph.WithApproval(pause.PauseID, "write", approve), graph.WithResumeValue(pause.PauseID, "write", "invalid", true)))
 	require.Error(t, err)
 	_, err = graph.Collect(g.Run(ctx, nil, graph.WithRunID("second")))
 	var other *graph.InterruptError
@@ -81,7 +81,7 @@ func (failedStore) Save(context.Context, *checkpoint.Checkpoint) error { return 
 func TestPauseSaveFailure(t *testing.T) {
 	g, err := graph.New().Node("start", func(context.Context, graph.Scope) (*graph.Command, error) {
 		return graph.To(graph.END)
-	}, graph.END).Start("start").InterruptBefore("start").WithCheckpointer(failedStore{checkpoint.NewInMemoryCheckpointer()}, "job").Build()
+	}, graph.END).Start("start").InterruptBefore("start").WithWorkflow("test", 1).WithCheckpointer(failedStore{checkpoint.NewInMemoryCheckpointer()}, "job").Build()
 	require.NoError(t, err)
 	_, err = graph.Collect(g.Run(context.Background(), nil))
 	require.ErrorIs(t, err, errDisk)
@@ -137,7 +137,7 @@ func TestParallelGuardHistory(t *testing.T) {
 	work := func(context.Context, graph.Scope) (*graph.Command, error) { calls.Add(1); return graph.To("done") }
 	g, err := graph.New().Node("a", work, "done").Node("b", work, "done").Node("done", func(context.Context, graph.Scope) (*graph.Command, error) { return graph.To(graph.END) }, graph.END).
 		Start("b", "a").InterruptBefore("b").InterruptBefore("a", graph.WithApprovalGuard(func(context.Context, graph.ReadOnlyScope) (bool, string, error) { return true, "check total", nil })).
-		InterruptAfter("a").InterruptBefore("done").WithCheckpointer(store, "job").Build()
+		InterruptAfter("a").InterruptBefore("done").WithWorkflow("test", 1).WithCheckpointer(store, "job").Build()
 	require.NoError(t, err)
 	var pause *graph.InterruptError
 	_, err = graph.Collect(g.Run(ctx, nil))
@@ -228,10 +228,10 @@ func TestAnswerActivatesSiblingGuard(t *testing.T) {
 	}
 	store := checkpoint.NewInMemoryCheckpointer()
 	g, err := graph.New(key).Node("answer", work, graph.END).Node("send", work, graph.END).
-		Start("answer", "send").InterruptBefore("answer").
+		Start("answer", "send").InterruptBefore("answer", graph.WithInputKey(key)).
 		InterruptBefore("send", graph.WithApprovalGuard(func(_ context.Context, s graph.ReadOnlyScope) (bool, string, error) {
 			return graph.Get(s, key), "send requested", nil
-		})).WithCheckpointer(store, "job").Build()
+		})).WithWorkflow("test", 1).WithCheckpointer(store, "job").Build()
 	require.NoError(t, err)
 	var pause *graph.InterruptError
 	_, err = graph.Collect(g.Run(ctx, nil))
@@ -246,10 +246,10 @@ func TestAnswerActivatesSiblingGuard(t *testing.T) {
 	_, err = graph.Collect(g.Resume(ctx, "job", graph.WithResumeValue(first, "answer", key.Name(), true)))
 	require.ErrorAs(t, err, &pause)
 	require.NotEqual(t, first, pause.PauseID)
-	require.Equal(t, []string{"answer", "send"}, pause.Pending)
+	require.Equal(t, []string{"send"}, pause.Pending)
 	require.Zero(t, calls.Load())
 	yes := &graph.ApprovalResponse{Decision: graph.ApprovalApproved}
-	_, err = graph.Collect(g.Resume(ctx, "job", graph.WithApproval(pause.PauseID, "answer", yes), graph.WithApproval(pause.PauseID, "send", yes)))
+	_, err = graph.Collect(g.Resume(ctx, "job", graph.WithApproval(pause.PauseID, "send", yes)))
 	require.NoError(t, err)
 	require.Equal(t, int32(2), calls.Load())
 }
@@ -296,7 +296,7 @@ func TestAfterGuardRecoversWithoutRepeatingAction(t *testing.T) {
 					return false, "", errors.New("wrong recovered total")
 				}
 				return true, "verify receipt", nil
-			})).WithCheckpointer(store, "job").Build()
+			})).WithWorkflow("test", 1).WithCheckpointer(store, "job").Build()
 			require.NoError(t, err)
 			_, err = graph.Collect(g.Run(ctx, nil, graph.WithCheckpointInterval(5)))
 			require.ErrorIs(t, err, failed)

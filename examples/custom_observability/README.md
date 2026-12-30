@@ -4,7 +4,7 @@ A custom collector consumes lifecycle events. Inspect the counts and timings at 
 of the run. Aggregate by a small, known set of labels to keep time-series cardinality
 bounded.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/custom_observability

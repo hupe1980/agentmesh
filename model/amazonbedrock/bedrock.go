@@ -2,6 +2,7 @@ package amazonbedrock
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"strings"
@@ -203,18 +204,13 @@ func (m *Model) streamingGenerate(
 		return
 	}
 
-	stream := output.GetStream()
-	defer func() { _ = stream.Close() }()
-
-	state := &streamState{}
-	m.processStreamEvents(stream, state, yield)
-
-	if err := stream.Err(); err != nil {
-		yield(nil, fmt.Errorf("bedrock stream error: %w", err))
+	if output == nil || output.GetStream() == nil {
+		yield(nil, model.ErrNoResponse)
 		return
 	}
-
-	m.yieldFinalResponse(state, yield)
+	stream := output.GetStream()
+	defer func() { _ = stream.Close() }()
+	m.readStream(ctx, stream, yield)
 }
 
 // streamState holds the accumulated state during streaming.
@@ -226,15 +222,26 @@ type streamState struct {
 	usage          *model.UsageInfo
 }
 
-// processStreamEvents processes all events from the stream.
-func (m *Model) processStreamEvents(
-	stream *bedrockruntime.ConverseStreamEventStream,
-	state *streamState,
-	yield func(*model.Response, error) bool,
-) {
-	for event := range stream.Events() {
-		if !m.handleStreamEvent(event, state, yield) {
+func (m *Model) readStream(ctx context.Context, stream *bedrockruntime.ConverseStreamEventStream, yield func(*model.Response, error) bool) {
+	state := &streamState{}
+	events := stream.Events()
+	for {
+		select {
+		case <-ctx.Done():
+			yield(nil, ctx.Err())
 			return
+		case event, ok := <-events:
+			if !ok {
+				if err := stream.Err(); err != nil {
+					yield(nil, fmt.Errorf("bedrock stream error: %w", err))
+					return
+				}
+				m.yieldFinalResponse(state, yield)
+				return
+			}
+			if !m.handleStreamEvent(event, state, yield) {
+				return
+			}
 		}
 	}
 }
@@ -261,6 +268,10 @@ func (m *Model) handleStreamEvent(
 			argsJSON := state.currentToolUse.inputJSON
 			if argsJSON == "" {
 				argsJSON = "{}"
+			}
+			if state.currentToolUse.name == "" || state.currentToolUse.id == "" || !strings.HasPrefix(strings.TrimSpace(argsJSON), "{") || !json.Valid([]byte(argsJSON)) {
+				yield(nil, fmt.Errorf("bedrock: incomplete tool call: %w", model.ErrNoResponse))
+				return false
 			}
 			state.toolCalls = append(state.toolCalls, message.ToolCall{
 				ID:        state.currentToolUse.id,
@@ -302,24 +313,16 @@ func (m *Model) handleContentBlockDelta(
 
 // yieldFinalResponse yields the final complete response.
 func (m *Model) yieldFinalResponse(state *streamState, yield func(*model.Response, error) bool) {
-	var finalMsg message.Message
-	if len(state.toolCalls) > 0 {
-		aiMsg := message.NewAIMessage(message.Parts{
-			message.TextPart{Text: state.textBuffer.String()},
-		})
-		aiMsg.ToolCalls = state.toolCalls
-		finalMsg = aiMsg
-	} else {
-		finalMsg = message.NewAIMessageFromText(state.textBuffer.String())
+	reason := types.StopReason(state.stopReason)
+	textComplete := state.textBuffer.Len() > 0 && len(state.toolCalls) == 0 && (reason == types.StopReasonEndTurn || reason == types.StopReasonStopSequence)
+	toolsComplete := len(state.toolCalls) > 0 && reason == types.StopReasonToolUse
+	if state.currentToolUse != nil || (!textComplete && !toolsComplete) {
+		yield(nil, fmt.Errorf("bedrock: incomplete stream (stop reason %q): %w", state.stopReason, model.ErrNoResponse))
+		return
 	}
-
-	resp := &model.Response{
-		Message:      finalMsg,
-		FinishReason: state.stopReason,
-		Usage:        state.usage,
-		Partial:      false,
-	}
-	yield(resp, nil)
+	msg := message.NewAIMessageFromText(state.textBuffer.String())
+	msg.ToolCalls = state.toolCalls
+	yield(&model.Response{Message: msg, FinishReason: state.stopReason, Usage: state.usage}, nil)
 }
 
 // toolUseBuilder accumulates tool use data during streaming.

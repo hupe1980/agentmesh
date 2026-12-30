@@ -25,6 +25,9 @@ func NewGraphEventHandler(server *Server, runID string) *GraphEventHandler {
 
 // HandleEvent implements event.Handler interface.
 func (h *GraphEventHandler) HandleEvent(ctx context.Context, e event.Event) error {
+	if e.RunID != "" && h.runID != "" && e.RunID != h.runID {
+		return nil
+	}
 	// Convert graph event to enhanced ExecutionEvent
 	vizEvent := ConvertGraphEvent(e, h.runID)
 

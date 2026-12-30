@@ -5,8 +5,8 @@ import (
 )
 
 // Middleware intercepts and extends tool execution.
-// Middleware can add cross-cutting concerns like timeouts, circuit breakers, caching, etc.
-// without modifying the tool executor implementation.
+// Middleware can apply deadlines, circuit breakers or auditing. On an agent
+// tool node it must forward the whole batch unchanged once or return an error.
 //
 // Example:
 //
@@ -53,13 +53,11 @@ func (f MiddlewareFunc) Wrap(next Executor) Executor {
 //
 //	executor := tool.Chain(
 //	    tool.NewSequentialExecutor(registry),
-//	    middleware.NewCacheMiddleware(),
 //	    middleware.NewTimeoutMiddleware(30*time.Second),
 //	    middleware.NewCircuitBreakerMiddleware(5, time.Minute),
 //	)
 //
-// This produces: cache(timeout(circuitBreaker(executor)))
-// Execution flows: cache → timeout → circuitBreaker → executor
+// Execution flows from timeout to circuit breaker to executor.
 func Chain(executor Executor, middleware ...Middleware) Executor {
 	// Apply middleware in reverse order so the first middleware is outermost
 	for i := len(middleware) - 1; i >= 0; i-- {

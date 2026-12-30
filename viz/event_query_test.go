@@ -1,6 +1,7 @@
 package viz
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -272,4 +273,64 @@ func TestRetainedEvents(t *testing.T) {
 	gone, err := s.Query("r", EventFilter{Nodes: []string{"gone"}})
 	require.NoError(t, err)
 	require.Empty(t, gone)
+}
+
+func TestReviewStatus(t *testing.T) {
+	store := NewEventStore(2)
+	for _, typ := range []EventType{EventGraphStart, EventInterrupt, EventResume, EventInterrupt} {
+		require.NoError(t, store.Append(ExecutionEvent{RunID: "review", Type: typ, Timestamp: time.Now()}))
+	}
+	run, err := store.GetRun("review")
+	require.NoError(t, err)
+	require.Equal(t, StatusPaused, run.Status)
+	require.Nil(t, run.EndTime)
+	analytics, err := NewAnalyticsCollector(store).CollectRunAnalytics("review")
+	require.NoError(t, err)
+	require.Equal(t, string(StatusPaused), analytics.Status)
+}
+
+func TestAttemptIsolation(t *testing.T) {
+	store := NewEventStore(2)
+	for _, x := range []ExecutionEvent{
+		{RunID: "a", Attempt: 1, Type: EventGraphStart},
+		{RunID: "a", Attempt: 1, Type: EventInterrupt},
+		{RunID: "b", Attempt: 2, Type: EventGraphComplete},
+		{RunID: "a", Attempt: 3, Type: EventResume},
+		{RunID: "a", Attempt: 3, Type: EventInterrupt},
+		{RunID: "a", Attempt: 1, Type: EventGraphComplete},
+	} {
+		require.NoError(t, store.Append(x))
+	}
+	first, err := store.GetRun("a")
+	require.NoError(t, err)
+	require.True(t, first.Truncated)
+	require.Equal(t, StatusPaused, first.Status)
+	second, err := store.GetRun("b")
+	require.NoError(t, err)
+	require.False(t, second.Truncated)
+	require.Equal(t, StatusCompleted, second.Status)
+	metrics, err := NewAnalyticsCollector(store).CollectRunAnalytics("a")
+	require.NoError(t, err)
+	require.True(t, metrics.Truncated)
+	require.Equal(t, "paused", metrics.Status)
+}
+
+func TestReviewAtZeroCapacity(t *testing.T) {
+	store := NewEventStore(0)
+	e := ExecutionEvent{RunID: "job", Type: EventInterrupt, Attempt: 3, Payload: EventPayload{Metadata: map[string]any{"durable": true, "secret": "private-marker"}}}
+	require.NoError(t, store.Append(e))
+	run, err := store.GetRun("job")
+	require.NoError(t, err)
+	require.True(t, run.Truncated)
+	require.True(t, run.Review.Durable)
+	require.NotContains(t, fmt.Sprint(run), "private-marker")
+	run.Review.Durable = false
+	require.NoError(t, store.Append(ExecutionEvent{RunID: "job", Type: EventGraphComplete, Attempt: 1}))
+	run, err = store.GetRun("job")
+	require.NoError(t, err)
+	require.True(t, run.Review.Durable)
+	require.NoError(t, store.Append(ExecutionEvent{RunID: "job", Type: EventResume, Attempt: 4}))
+	run, err = store.GetRun("job")
+	require.NoError(t, err)
+	require.Nil(t, run.Review)
 }

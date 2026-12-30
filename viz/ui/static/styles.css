@@ -179,6 +179,11 @@ body {
 }
 
 .run-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    font: inherit;
+    color: inherit;
     padding: var(--spacing-md);
     margin-bottom: var(--spacing-sm);
     background: var(--bg-secondary);

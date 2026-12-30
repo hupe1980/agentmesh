@@ -4,7 +4,7 @@ The program simulates one reviewer and prints the approved task. No shipment is 
 The first iterator stops before approval. The second submits the original `PauseID` with
 a named decision.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/human_approval

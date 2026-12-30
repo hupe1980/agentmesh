@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/hupe1980/agentmesh/internal/jsonschema"
 	"github.com/hupe1980/agentmesh/internal/validate"
@@ -21,6 +22,7 @@ type FuncToolOption func(*FuncToolOptions)
 // FuncTool wraps a Go function as a callable tool with JSON Schema validation.
 // It provides type-safe tool implementations with automatic argument parsing.
 type FuncTool[T any, R any] struct {
+	schemaCache
 	// name is the tool identifier (snake_case recommended).
 	name string
 	// description is the human-readable description shown to models.
@@ -116,7 +118,7 @@ func (t *FuncTool[T, R]) Description() string { return t.description }
 // Definition returns the tool definition with schema.
 func (t *FuncTool[T, R]) Definition() *Definition {
 	return &Definition{
-		Type: "function",
+		Type: functionType,
 		Function: FunctionDefinition{
 			Name:        t.name,
 			Description: t.description,
@@ -125,35 +127,44 @@ func (t *FuncTool[T, R]) Definition() *Definition {
 	}
 }
 
-// Call executes the tool function with JSON-serialized arguments.
-// It validates arguments against the JSON Schema, deserializes them to type T,
-// and invokes the wrapped function.
-// Returns an error if validation fails or the function returns an error.
+// decodeInput keeps integers exact even when the argument struct contains any.
+func decodeInput[T any](args string) (T, error) {
+	d := json.NewDecoder(strings.NewReader(args))
+	d.UseNumber()
+	var input T
+	err := d.Decode(&input)
+	return input, err
+}
+
+func (t *FuncTool[T, R]) checkInput(args string) error {
+	if t.fn == nil {
+		return fmt.Errorf("missing tool function")
+	}
+	_, err := decodeInput[T](args)
+	return err
+}
+
+// Call checks the schema and decodes the JSON object before calling the Go function.
 func (t *FuncTool[T, R]) Call(ctx context.Context, args string) (any, error) {
-	// Parse JSON to map for validation (avoids double parsing in jsonschema.Validate)
-	var argsMap any
-	if err := json.Unmarshal([]byte(args), &argsMap); err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if t.fn == nil {
+		return nil, fmt.Errorf("tool/func %q: missing tool function", t.name)
+	}
+	s, err := compileSchema(t, t.parameters)
+	if err != nil {
+		return nil, fmt.Errorf("tool/func %q: invalid schema: %w", t.name, err)
+	}
+	if err := validateArguments(s, args); err != nil {
+		return nil, fmt.Errorf("tool/func %q: %w", t.name, err)
+	}
+	input, err := decodeInput[T](args)
+	if err != nil {
 		return nil, fmt.Errorf("tool/func %q: invalid JSON arguments: %w", t.name, err)
 	}
-
-	// Validate parsed data against JSON Schema
-	result := jsonschema.Validate(t.parameters, argsMap)
-	if !result.Valid {
-		return nil, fmt.Errorf("tool/func %q: invalid arguments: %v", t.name, result.Errors)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
-	// Parse into typed struct
-	var parsedArgs T
-	if err := json.Unmarshal([]byte(args), &parsedArgs); err != nil {
-		return nil, fmt.Errorf("tool/func %q: invalid JSON arguments: %w", t.name, err)
-	}
-
-	// Respect cancellation early
-	select {
-	case <-ctx.Done():
-		return nil, fmt.Errorf("tool/func %q: canceled: %w", t.name, ctx.Err())
-	default:
-	}
-
-	return t.fn(ctx, parsedArgs)
+	return t.fn(ctx, input)
 }

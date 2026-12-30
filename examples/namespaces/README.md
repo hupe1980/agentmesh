@@ -4,7 +4,7 @@ The two agents each see their own prefixed keys. A cross-namespace lookup return
 value. The merge step can also access a global key. Use separate storage and application
 authorization for tenant isolation.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/namespaces

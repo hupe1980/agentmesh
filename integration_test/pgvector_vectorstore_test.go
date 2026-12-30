@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -129,8 +130,6 @@ func TestPgvectorVectorStore_Namespaces(t *testing.T) {
 	connStr, cleanup := setupPostgresContainer(t, ctx)
 	defer cleanup()
 
-	embedder := embedding.NewSimpleEmbedder(4)
-
 	store, err := vspgvector.New(ctx, connStr,
 		vspgvector.WithTableName("namespace_test"),
 		vspgvector.WithDimensions(4),
@@ -139,49 +138,35 @@ func TestPgvectorVectorStore_Namespaces(t *testing.T) {
 	require.NoError(t, err)
 	defer store.Close()
 
-	docsA := []vectorstore.Document{
-		{ID: "a1", Content: "Document in namespace A"},
-		{ID: "a2", Content: "Another document in namespace A"},
+	v := embedding.Vector{1, 0, 0, 0}
+	names := []string{"a-b", "ab", "", strings.Repeat("x", 70) + "a", strings.Repeat("x", 70) + "b"}
+	for _, ns := range names {
+		docs := []vectorstore.Document{{ID: "same", Content: "in:" + ns, Embedding: v, Metadata: vectorstore.Metadata{"n": 7}}}
+		require.NoError(t, store.Add(ctx, docs, func(o *vectorstore.AddOptions) { o.Namespace = ns }))
 	}
-	for i := range docsA {
-		emb, err := embedder.Embed(ctx, docsA[i].Content)
+	check := func(ns string, filter vectorstore.Filter, want bool) {
+		t.Helper()
+		hits, err := store.Search(ctx, v, vectorstore.SearchOptions{Namespace: ns, Filter: filter})
 		require.NoError(t, err)
-		docsA[i].Embedding = emb
+		if !want {
+			require.Empty(t, hits)
+			return
+		}
+		require.Len(t, hits, 1)
+		require.Equal(t, "in:"+ns, hits[0].Content)
 	}
-	err = store.Add(ctx, docsA, func(o *vectorstore.AddOptions) {
-		o.Namespace = "ns_a"
-	})
-	require.NoError(t, err)
-
-	docsB := []vectorstore.Document{
-		{ID: "b1", Content: "Document in namespace B"},
+	for _, ns := range names {
+		check(ns, nil, true)
 	}
-	for i := range docsB {
-		emb, err := embedder.Embed(ctx, docsB[i].Content)
-		require.NoError(t, err)
-		docsB[i].Embedding = emb
+	require.NoError(t, store.Delete(ctx, []string{"same"}, names[0]))
+	for i, ns := range names {
+		check(ns, nil, i != 0)
+		check(ns, vectorstore.In("n", 6, 7), i != 0)
+		check(ns, vectorstore.Eq("n", "7"), false)
 	}
-	err = store.Add(ctx, docsB, func(o *vectorstore.AddOptions) {
-		o.Namespace = "ns_b"
-	})
-	require.NoError(t, err)
+	require.NoError(t, store.Add(ctx, []vectorstore.Document{{ID: "same", Content: "replacement", Embedding: v}}, func(o *vectorstore.AddOptions) { o.Upsert = false }))
+	check("", nil, true)
 
-	queryEmb, err := embedder.Embed(ctx, "document")
-	require.NoError(t, err)
-
-	results, err := store.Search(ctx, queryEmb, vectorstore.SearchOptions{
-		K:         10,
-		Namespace: "ns_a",
-	})
-	require.NoError(t, err)
-	assert.Len(t, results, 2)
-
-	results, err = store.Search(ctx, queryEmb, vectorstore.SearchOptions{
-		K:         10,
-		Namespace: "ns_b",
-	})
-	require.NoError(t, err)
-	assert.Len(t, results, 1)
 }
 
 func TestPgvectorVectorStore_IndexOperations(t *testing.T) {

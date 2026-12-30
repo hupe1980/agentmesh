@@ -53,7 +53,7 @@ func main() {
 	g.Start("step1")
 
 	// Set checkpointer using builder method
-	g.WithCheckpointer(cp, runID)
+	g.WithWorkflow("checkpoint-signing", 1).WithCheckpointer(cp, runID)
 
 	compiled, err := g.Build()
 	if err != nil {

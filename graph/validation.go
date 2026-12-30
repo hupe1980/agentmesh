@@ -11,6 +11,7 @@ type ValidationErrorType string
 const (
 	ErrorTypeCycle            ValidationErrorType = "CYCLE"
 	ErrorTypeDisconnected     ValidationErrorType = "DISCONNECTED"
+	ErrorTypeInvalidRecovery  ValidationErrorType = "INVALID_RECOVERY"
 	ErrorTypeInvalidKey       ValidationErrorType = "INVALID_KEY"
 	ErrorTypeDuplicateKey     ValidationErrorType = "DUPLICATE_KEY"
 	ErrorTypeInvalidEntryNode ValidationErrorType = "INVALID_ENTRY_NODE"
@@ -85,6 +86,17 @@ func (b *Builder) Validate(opts ...ValidationOptions) []ValidationError {
 		return nil
 	}
 
+	errors := b.validateTopology(opt)
+	if err := b.validateRecovery(); err != nil {
+		errors = append(errors, ValidationError{Type: ErrorTypeInvalidRecovery, Message: err.Error()})
+	}
+	return errors
+}
+
+func (b *Builder) validateTopology(opt ValidationOptions) []ValidationError {
+	if opt.Level == ValidationLevelNone {
+		return nil
+	}
 	var errors []ValidationError
 
 	// Key validation

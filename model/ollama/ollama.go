@@ -247,7 +247,7 @@ func decodeReply(r io.Reader, yield func(*model.Response, error) bool) error {
 	for {
 		var part chunk
 		if err := dec.Decode(&part); err != nil {
-			return fmt.Errorf("ollama: incomplete reply: %w", err)
+			return decodeError(err)
 		}
 		if part.Error != "" {
 			return fmt.Errorf("ollama: %s", part.Error)
@@ -264,6 +264,9 @@ func decodeReply(r io.Reader, yield func(*model.Response, error) bool) error {
 			calls = append(calls, message.ToolCall{ID: id, Name: tc.Function.Name, Type: "function", Arguments: string(tc.Function.Arguments)})
 		}
 		if part.Done {
+			if part.Reason == "length" || (text.Len() == 0 && len(calls) == 0) {
+				return fmt.Errorf("ollama: incomplete reply: %w", model.ErrNoResponse)
+			}
 			msg := message.NewAIMessageFromText(text.String())
 			msg.ToolCalls = calls
 			reason := cmp.Or(part.Reason, "stop")
@@ -277,4 +280,11 @@ func decodeReply(r io.Reader, yield func(*model.Response, error) bool) error {
 			return nil
 		}
 	}
+}
+
+func decodeError(err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("ollama: incomplete reply: %w: %w", model.ErrNoResponse, err)
+	}
+	return fmt.Errorf("ollama: decode reply: %w", err)
 }

@@ -101,40 +101,45 @@ func TestWeaviateVectorStore_Namespaces(t *testing.T) {
 	store, cleanup := setupWeaviateContainer(t, ctx)
 	defer cleanup()
 
-	// Add documents to different namespaces
-	docs1 := []vectorstore.Document{
-		{ID: "ns1-doc1", Content: "Namespace 1 doc", Embedding: []float32{0.1, 0.2, 0.3, 0.4}},
+	query := []float32{1, 0, 0, 0}
+	namespaces := []string{"", "group-a", "Group A", "group/a"}
+	for _, ns := range namespaces {
+		docs := []vectorstore.Document{{ID: "same", Content: "shared " + ns, Embedding: query, Metadata: map[string]any{"label": ns}}}
+		require.NoError(t, store.Add(ctx, docs, func(o *vectorstore.AddOptions) { o.Namespace = ns }))
 	}
-	docs2 := []vectorstore.Document{
-		{ID: "ns2-doc1", Content: "Namespace 2 doc", Embedding: []float32{0.5, 0.6, 0.7, 0.8}},
+
+	check := func(ns string, removed bool) {
+		t.Helper()
+		opts := vectorstore.SearchOptions{K: 10, Namespace: ns}
+		for _, hybrid := range []bool{false, true} {
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				var docs []vectorstore.Document
+				var err error
+				if hybrid {
+					docs, err = store.SearchHybrid(ctx, "shared", query, vectorstore.HybridSearchOptions{SearchOptions: opts, Alpha: 0.5})
+				} else {
+					docs, err = store.Search(ctx, query, opts)
+				}
+				require.NoError(c, err)
+				if removed {
+					require.Empty(c, docs)
+					return
+				}
+				require.Len(c, docs, 1)
+				require.Equal(c, "same", docs[0].ID)
+				require.Equal(c, "shared "+ns, docs[0].Content)
+				require.Equal(c, ns, docs[0].Metadata["label"])
+			}, 10*time.Second, 100*time.Millisecond)
+		}
+	}
+	for _, ns := range namespaces {
+		check(ns, false)
+	}
+	require.NoError(t, store.Delete(ctx, []string{"same"}, "group-a"))
+	for _, ns := range namespaces {
+		check(ns, ns == "group-a")
 	}
 
-	err := store.Add(ctx, docs1, func(o *vectorstore.AddOptions) { o.Namespace = "namespace1" })
-	require.NoError(t, err)
-
-	err = store.Add(ctx, docs2, func(o *vectorstore.AddOptions) { o.Namespace = "namespace2" })
-	require.NoError(t, err)
-
-	// Wait for indexing
-	time.Sleep(1 * time.Second)
-
-	// Search in namespace1
-	results, err := store.Search(ctx, []float32{0.1, 0.2, 0.3, 0.4}, vectorstore.SearchOptions{
-		K:         5,
-		Namespace: "namespace1",
-	})
-	require.NoError(t, err)
-	assert.Len(t, results, 1)
-	assert.Equal(t, "ns1-doc1", results[0].ID)
-
-	// Search in namespace2
-	results, err = store.Search(ctx, []float32{0.5, 0.6, 0.7, 0.8}, vectorstore.SearchOptions{
-		K:         5,
-		Namespace: "namespace2",
-	})
-	require.NoError(t, err)
-	assert.Len(t, results, 1)
-	assert.Equal(t, "ns2-doc1", results[0].ID)
 }
 
 func TestWeaviateVectorStore_IndexOperations(t *testing.T) {

@@ -4,7 +4,7 @@ Follow the score from analysis to validation and processing. The builder declare
 destinations. The command returned by each node selects the route for this run. Change
 the score to exercise the other path.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/builder_api

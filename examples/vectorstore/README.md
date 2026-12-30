@@ -4,7 +4,7 @@ A local embedder produces vectors for insertion and search. Inspect returned doc
 scores and metadata. Replace the demonstration embedder and rebuild the index before
 evaluating retrieval quality.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/vectorstore

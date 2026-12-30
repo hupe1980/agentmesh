@@ -13,7 +13,7 @@ import (
 )
 
 var (
-	// ErrNoResponse is returned when a model generates no responses.
+	// ErrNoResponse indicates that generation ended without a complete response.
 	ErrNoResponse = errors.New("model: no response generated")
 )
 
@@ -57,36 +57,12 @@ type Request struct {
 	// Only relevant if Capabilities().Tools is true.
 	Tools []tool.Tool
 
-	// Instructions is an optional instruction text sent with this request.
-	// When provided, it will be prepended to the messages (or sent via provider-specific
-	// system parameter). This is sent per-request and not stored in conversation history,
-	// making it more token-efficient than adding a system message to the state.
-	//
-	// Instructions supports dynamic resolution from graph state via template placeholders,
-	// but by the time it reaches the model, it's already resolved to a plain string.
-	//
-	// If empty, only the messages from the Messages field are used.
+	// Instructions contains the resolved system instructions for this request.
+	// Adapters use the provider's system field or prepend a system message.
 	Instructions string
 
-	// OutputSchema is an optional structured output schema with metadata.
-	// When provided (and Capabilities().StructuredOutput is true), the model will
-	// be constrained to generate valid JSON matching this schema.
-	//
-	// This field provides additional metadata compared to Schema:
-	//  - Name: Schema identifier for logging/debugging
-	//  - Strict: Whether to enforce strict schema validation (provider-specific)
-	//  - Description: Human-readable schema description
-	//  - Schema: The actual JSON Schema definition
-	//
-	// If both Schema and OutputSchema are provided, OutputSchema takes precedence.
-	//
-	// Example:
-	//  type Result struct {
-	//      Answer     string  `json:"answer" jsonschema:"required"`
-	//      Confidence float64 `json:"confidence" jsonschema:"required"`
-	//  }
-	//  outputSchema, _ := schema.NewOutputSchema("result", Result{})
-	//  req.OutputSchema = &outputSchema
+	// OutputSchema requests structured generation. Native enforcement depends
+	// on the provider. Validate the returned value before using it.
 	OutputSchema *schema.OutputSchema
 
 	// Stream indicates whether to use streaming mode.
@@ -263,7 +239,8 @@ type Model interface {
 	Capabilities() Capabilities
 }
 
-// Last consumes an iterator and returns only the final response and error.
+// Last consumes an iterator and returns its single complete response.
+// Empty, preview-only or malformed sequences return [ErrNoResponse].
 // This is the standard way to use Generate() in blocking/non-streaming mode.
 //
 // Example:
@@ -278,18 +255,28 @@ type Model interface {
 //	    fmt.Println("Reasoning:", resp.Reasoning)
 //	}
 func Last(seq iter.Seq2[*Response, error]) (*Response, error) {
-	var lastResp *Response
-	var lastErr error
+	return collect(seq, nil)
+}
 
+func collect(seq iter.Seq2[*Response, error], preview func(*Response)) (*Response, error) {
+	var final *Response
 	for resp, err := range seq {
-		lastResp = resp
 		if err != nil {
-			lastErr = err
-			break
+			return nil, err
+		}
+		if resp == nil || resp.Message == nil || final != nil {
+			return nil, ErrNoResponse
+		}
+		if !resp.Partial {
+			final = resp
+		} else if preview != nil {
+			preview(resp)
 		}
 	}
-
-	return lastResp, lastErr
+	if final == nil {
+		return nil, ErrNoResponse
+	}
+	return final, nil
 }
 
 // LastStructured extracts the last response from an iterator and unmarshals
@@ -316,16 +303,9 @@ func Last(seq iter.Seq2[*Response, error]) (*Response, error) {
 //	}
 //	fmt.Printf("Rating: %d/5\n", review.Rating)
 func LastStructured[T any](seq iter.Seq2[*Response, error]) (*T, error) {
-	var lastResp *Response
-	for resp, err := range seq {
-		if err != nil {
-			return nil, err
-		}
-		lastResp = resp
-	}
-
-	if lastResp == nil || lastResp.Message == nil {
-		return nil, ErrNoResponse
+	lastResp, err := Last(seq)
+	if err != nil {
+		return nil, err
 	}
 
 	// Use String() to extract text content from message parts
@@ -339,8 +319,8 @@ func LastStructured[T any](seq iter.Seq2[*Response, error]) (*T, error) {
 	return &result, nil
 }
 
-// Collect gathers all responses from an iterator into a slice.
-// The final error (if any) is returned separately.
+// Collect gathers previews followed by the single complete response.
+// On failure it returns only the previews and the error.
 //
 // Example:
 //
@@ -353,16 +333,12 @@ func LastStructured[T any](seq iter.Seq2[*Response, error]) (*T, error) {
 //	    fmt.Print(resp.Message.String())
 //	}
 func Collect(seq iter.Seq2[*Response, error]) ([]*Response, error) {
-	responses := make([]*Response, 0)
-	var lastErr error
-
-	for resp, err := range seq {
-		if err != nil {
-			lastErr = err
-			break
-		}
-		responses = append(responses, resp)
+	responses := make([]*Response, 0, 1)
+	final, err := collect(seq, func(preview *Response) {
+		responses = append(responses, preview)
+	})
+	if err != nil {
+		return responses, err
 	}
-
-	return responses, lastErr
+	return append(responses, final), nil
 }

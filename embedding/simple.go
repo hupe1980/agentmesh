@@ -8,9 +8,8 @@ import (
 	"github.com/hupe1980/agentmesh/internal/safeconv"
 )
 
-// SimpleEmbedder provides a basic deterministic embedder for testing.
-// It uses hash-based pseudo-embeddings that preserve some semantic properties.
-// For production use, integrate with real embedding models (OpenAI, Anthropic, etc.).
+// SimpleEmbedder hashes text into deterministic vectors for tests.
+// Scores do not measure semantic similarity. Empty text yields a zero vector.
 type SimpleEmbedder struct {
 	dimensions int
 }
@@ -33,16 +32,13 @@ func (se *SimpleEmbedder) Embed(ctx context.Context, text string) ([]float32, er
 		return embedding, nil
 	}
 
-	// Generate multiple hash values for different dimensions
 	for i := 0; i < se.dimensions; i++ {
 		h := fnv.New64a()
 		// Add dimension index to create variation
 		_, _ = h.Write([]byte(text))
 		_, _ = h.Write([]byte{byte(i)})
 
-		// Convert hash to float in range [-1, 1]
 		hash := h.Sum64()
-		// Use safe conversion to prevent overflow
 		normalized := safeconv.Uint64ToInt64(hash % uint64(math.MaxInt64))
 		embedding[i] = float32(normalized) / float32(math.MaxInt64)
 	}

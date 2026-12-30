@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -54,10 +55,10 @@ func TestTimeoutMiddleware_Wrap(t *testing.T) {
 		}
 
 		results, err := exec.Execute(context.Background(), calls)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Len(t, results, 1)
 		require.Error(t, results[0].Error)
-		assert.Contains(t, results[0].Error.Error(), "timeout")
+		assert.ErrorIs(t, results[0].Error, context.DeadlineExceeded)
 	})
 
 	t.Run("handles multiple calls timeout", func(t *testing.T) {
@@ -72,7 +73,7 @@ func TestTimeoutMiddleware_Wrap(t *testing.T) {
 		}
 
 		results, err := exec.Execute(context.Background(), calls)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Len(t, results, 2)
 		assert.Error(t, results[0].Error)
 		assert.Error(t, results[1].Error)
@@ -111,7 +112,7 @@ func TestTimeoutMiddleware_Wrap(t *testing.T) {
 		require.Error(t, err)
 	})
 
-	t.Run("includes timeout duration in error message", func(t *testing.T) {
+	t.Run("marks unknown outcome for a missing receipt", func(t *testing.T) {
 		t.Parallel()
 
 		mw := NewTimeoutMiddleware(100 * time.Millisecond)
@@ -122,9 +123,9 @@ func TestTimeoutMiddleware_Wrap(t *testing.T) {
 		}
 
 		results, err := exec.Execute(context.Background(), calls)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Len(t, results, 1)
-		assert.Contains(t, results[0].Error.Error(), "100ms")
+		assert.ErrorIs(t, results[0].Error, tool.ErrOutcomeUnknown)
 	})
 
 	t.Run("completes just before timeout", func(t *testing.T) {
@@ -161,6 +162,52 @@ func slowToolExecutor(delay time.Duration, result any) tool.Executor {
 			return results, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		}
+	})
+}
+
+func TestTimeoutJoinsCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cleaned := make(chan struct{})
+		inner := tool.WrapFunc(func(ctx context.Context, _ []tool.Call) ([]tool.ExecutionResult, error) {
+			<-ctx.Done()
+			time.Sleep(time.Second)
+			close(cleaned)
+			return nil, ctx.Err()
+		})
+		calls := []tool.Call{{ID: "a", Name: "write", Arguments: "{}"}, {ID: "b", Name: "write", Arguments: "{}"}}
+		results, err := NewTimeoutMiddleware(time.Second).Wrap(inner).Execute(t.Context(), calls)
+		select {
+		case <-cleaned:
+		default:
+			t.Fatal("returned before cleanup")
+		}
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Len(t, results, len(calls))
+		for i, call := range calls {
+			require.Equal(t, call.ID, results[i].ToolCallID)
+			require.Equal(t, call.Name, results[i].ToolName)
+			require.ErrorIs(t, results[i].Error, context.DeadlineExceeded)
+			require.ErrorIs(t, results[i].Error, tool.ErrOutcomeUnknown)
+		}
+	})
+}
+
+func TestTimeoutPreservesPartialReceipts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		inner := tool.WrapFunc(func(ctx context.Context, _ []tool.Call) ([]tool.ExecutionResult, error) {
+			<-ctx.Done()
+			return []tool.ExecutionResult{{ToolCallID: "a", ToolName: "write", Result: "done"}, {}}, nil
+		})
+		calls := []tool.Call{{ID: "a", Name: "write", Arguments: "{}"}, {ID: "b", Name: "write", Arguments: "{}"}, {ID: "c", Name: "write", Arguments: "{}"}}
+		results, err := NewTimeoutMiddleware(time.Second).Wrap(inner).Execute(t.Context(), calls)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Len(t, results, len(calls))
+		require.Equal(t, "done", results[0].Result)
+		for i := 1; i < len(calls); i++ {
+			require.Equal(t, calls[i].ID, results[i].ToolCallID)
+			require.Equal(t, calls[i].Name, results[i].ToolName)
+			require.ErrorIs(t, results[i].Error, tool.ErrOutcomeUnknown)
 		}
 	})
 }

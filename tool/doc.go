@@ -4,8 +4,13 @@
 // and authorize the requested operation inside trusted code. A schema
 // describes input shape and does not grant permission.
 //
-// Use sequential execution for dependent operations. For independent calls,
-// cap concurrency and propagate the caller's context. Match results to calls
-// by ID. An external system can complete a request even when its caller
-// observes a timeout.
+// Build a [Registry] and supply one distinct ID and one JSON object per
+// call. The built-in executors run [ValidateCalls] before invoking any tool.
+// Failed validation returns a batch error and no results.
+//
+// Use [NewSequentialExecutor] for dependent operations. For independent
+// calls, use [NewParallelExecutor] with [WithMaxConcurrency]. Check both the
+// batch error and ordered results. [ErrSkipped] means the call never ran.
+// [ErrOutcomeUnknown] means a remote effect might have completed despite a
+// local interruption. Reconcile such writes before retrying them.
 package tool

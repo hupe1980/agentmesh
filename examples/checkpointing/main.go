@@ -81,7 +81,7 @@ func basicCheckpointingExample(ctx context.Context) {
 	g.Start("init")
 
 	// Configure with checkpointer
-	g.WithCheckpointer(checkpointer, "run-001")
+	g.WithWorkflow("checkpointing", 1).WithCheckpointer(checkpointer, "run-001")
 
 	compiled, err := g.Build()
 	if err != nil {
@@ -112,6 +112,7 @@ func resumeFromCheckpointExample(ctx context.Context) {
 
 	// Simulate a partially completed run by saving a checkpoint
 	partialCheckpoint := &checkpoint.Checkpoint{
+		Turn: checkpoint.Turn{Limit: graph.DefaultMaxSteps}, Workflow: checkpoint.Workflow{Name: "checkpointing", Revision: 1},
 		RunID:     "resume-run-001",
 		Superstep: 2,
 		State: map[string]any{
@@ -119,8 +120,9 @@ func resumeFromCheckpointExample(ctx context.Context) {
 			"status": "processing",
 			"data":   "partial-data",
 		},
-		CompletedNodes: []string{"init", "process"},
-		NextNodes:      []string{"validate"}, Committed: true,
+		CompletedNodes: []string{"process"},
+		NextNodes:      []string{"validate"},
+		Committed:      true,
 	}
 	if err := checkpointer.Save(ctx, partialCheckpoint); err != nil {
 		log.Fatalf("Failed to save partial checkpoint: %v", err)
@@ -155,7 +157,7 @@ func resumeFromCheckpointExample(ctx context.Context) {
 	}, graph.END)
 
 	g.Start("init")
-	g.WithCheckpointer(checkpointer, "resume-run-001")
+	g.WithWorkflow("checkpointing", 1).WithCheckpointer(checkpointer, "resume-run-001")
 
 	compiled, err := g.Build()
 	if err != nil {

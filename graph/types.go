@@ -80,6 +80,7 @@ type ExecutionConfig struct {
 // CheckpointConfig holds checkpointing configuration.
 // This enables state persistence, fault tolerance, and resume capabilities.
 type CheckpointConfig struct {
+	Workflow checkpoint.Workflow
 	// Checkpointer handles state persistence.
 	Checkpointer checkpoint.Checkpointer
 
@@ -115,7 +116,9 @@ type ExecutorConfig struct {
 type InterruptOption func(*interruptConfig)
 
 type interruptConfig struct {
-	guard ApprovalGuard
+	guard    ApprovalGuard
+	input    bool
+	inputKey string
 }
 
 // ApprovalGuard determines if approval is needed.

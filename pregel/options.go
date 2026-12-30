@@ -209,18 +209,8 @@ func WithVertexTimeout[S any, M any](timeout time.Duration) RuntimeOption[S, M] 
 	}
 }
 
-// WithQuotaConfig sets resource quotas to prevent memory exhaustion,
-// goroutine leaks, and runaway execution time.
-//
-// Recommended for production deployments to enforce resource limits.
-//
-// Example:
-//
-//	runtime.Run(ctx, state, graph, pregel.WithQuotaConfig(&pregel.QuotaConfig{
-//	    MaxMemoryBytes:   1024 * 1024 * 1024, // 1 GB
-//	    MaxGoroutines:    500,
-//	    MaxExecutionTime: 10 * time.Minute,
-//	}))
+// WithQuotaConfig configures resource checks for [NewRuntime]. A vertex
+// must observe context cancellation for the runtime to stop it promptly.
 func WithQuotaConfig[S any, M any](config *QuotaConfig) RuntimeOption[S, M] {
 	return func(o *RuntimeOptions[S, M]) {
 		o.QuotaConfig = config

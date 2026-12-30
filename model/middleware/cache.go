@@ -1,129 +1,221 @@
 package middleware
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
-
-	"encoding/json"
+	"encoding/binary"
 	"iter"
+	"strings"
 	"sync"
-	"sync/atomic"
+	"unicode/utf8"
 
+	"github.com/hupe1980/agentmesh/internal/validate"
 	"github.com/hupe1980/agentmesh/message"
-
 	"github.com/hupe1980/agentmesh/model"
 )
 
-// CacheMiddleware caches model responses to reduce redundant API calls.
-// Uses request content hash as cache key. Only caches complete (non-streaming) responses.
+const maxAnswerBytes = 64 << 10
+
+// CacheMiddleware reuses exact, complete text answers within one trusted
+// partition and wrapped executor. It is safe to share across callers.
 type CacheMiddleware struct {
-	cache  sync.Map
-	scopes atomic.Uint64
+	capacity int
+	scope    func(context.Context) string
+
+	mu         sync.Mutex
+	entries    map[cacheKey]*list.Element
+	recent     list.List
+	executors  uint64
+	generation uint64
 }
 
-// NewCacheMiddleware creates a new cache middleware.
-func NewCacheMiddleware() *CacheMiddleware {
-	return &CacheMiddleware{}
-}
-
-// Keep model identity separate even when middleware is reused across executors.
 type cacheKey struct {
-	scope  uint64
-	digest [sha256.Size]byte
+	executor uint64
+	digest   [sha256.Size]byte
 }
 
-type cachedResponse struct {
-	*model.Response
-	Message *message.SerializableMessage
+type cacheEntry struct {
+	key          cacheKey
+	text, finish string
 }
 
-// Wrap isolates cached replies by executor and serialized prompt.
+// NewCacheMiddleware limits the entire cache to capacity entries, each with
+// up to 64 KiB of answer text. The least recently used entry is evicted first.
+// Nonpositive capacity, a nil resolver or a blank scope disables reuse.
+//
+// Resolve scope from trusted context on every call. Include the authorized
+// audience and a revision for any changing model, routing or policy inputs.
+// Place authorization and request transformations outside this middleware.
+// Use it only when the same input can safely receive a previous answer.
+func NewCacheMiddleware(capacity int, scope func(context.Context) string) *CacheMiddleware {
+	return &CacheMiddleware{capacity: capacity, scope: scope, entries: make(map[cacheKey]*list.Element)}
+}
+
+// Wrap creates a distinct partition for the executor. Only plain text requests
+// without tools, schema, metadata or streaming are eligible. On a hit, Metadata
+// contains cache_hit=true and Usage is nil because no provider ran.
 func (m *CacheMiddleware) Wrap(next model.Executor) model.Executor {
-	scope := m.scopes.Add(1)
+	m.mu.Lock()
+	m.executors++
+	id := m.executors
+	m.mu.Unlock()
 	return model.WrapFunc(func(ctx context.Context, req *model.Request) iter.Seq2[*model.Response, error] {
 		return func(yield func(*model.Response, error) bool) {
 			if err := ctx.Err(); err != nil {
 				yield(nil, err)
 				return
 			}
-			key, ok := requestKey(scope, req)
+			key, ok := m.key(ctx, id, req)
 			if !ok {
-				next.Generate(ctx, req)(yield)
-				return
-			}
-			if cached := m.lookup(key); cached != nil {
-				yield(cached, nil)
-				return
-			}
-			var snapshot []byte
-			for resp, err := range next.Generate(ctx, req) {
-				if err != nil {
+				if err := ctx.Err(); err != nil {
 					yield(nil, err)
 					return
 				}
-				snapshot = nil
-				if resp != nil && !resp.Partial && resp.Message != nil && !message.HasToolCalls(resp.Message) && len(resp.Metadata) == 0 {
-					snapshot, _ = json.Marshal(cachedResponse{resp, message.ToSerializable(resp.Message)})
-				}
-				if !yield(resp, nil) {
-					return
-				}
+				next.Generate(ctx, req)(yield)
+				return
 			}
-			if snapshot != nil && ctx.Err() == nil {
-				m.cache.Store(key, snapshot)
+			hit, generation := m.lookup(key)
+			if err := ctx.Err(); err != nil {
+				yield(nil, err)
+				return
 			}
+			if hit != nil {
+				yield(&model.Response{
+					Message:      message.NewAIMessageFromText(hit.text),
+					FinishReason: hit.finish,
+					Metadata:     map[string]any{"cache_hit": true},
+				}, nil)
+				return
+			}
+			m.generate(ctx, next, req, key, generation, yield)
 		}
 	})
 }
 
-func requestKey(scope uint64, req *model.Request) (cacheKey, bool) {
-	if req == nil || req.Stream || len(req.Tools) > 0 || req.OutputSchema != nil {
-		return cacheKey{}, false
+func (m *CacheMiddleware) generate(ctx context.Context, next model.Executor, req *model.Request, key cacheKey, generation uint64, yield func(*model.Response, error) bool) {
+	a := runAttempt(ctx, next, req, yield)
+	if a.err != nil {
+		yield(nil, a.err)
+		return
 	}
-	// Concrete messages keep content private. Marshaling the interface directly
-	// collapses different prompts to the same JSON object.
-	history := make([]*message.SerializableMessage, len(req.Messages))
-	for i, msg := range req.Messages {
-		history[i] = message.ToSerializable(msg)
+	if a.final == nil { // The consumer stopped on a preview.
+		return
 	}
-	data, err := json.Marshal(struct {
-		*model.Request
-		Messages []*message.SerializableMessage
-	}{req, history})
-	if err != nil {
-		return cacheKey{}, false
+	if a.visible {
+		yield(a.final, nil)
+		return
 	}
-	return cacheKey{scope, sha256.Sum256(data)}, true
+	// Capture immutable fields before handing the response to the caller.
+	text, ok := answerText(a.final)
+	finish := a.final.FinishReason
+	if !yield(a.final, nil) || !ok || ctx.Err() != nil {
+		return
+	}
+	// A short substring can retain a much larger provider buffer.
+	m.store(generation, &cacheEntry{key: key, text: strings.Clone(text), finish: strings.Clone(finish)})
 }
 
-// Clear clears the cache.
+func answerText(r *model.Response) (string, bool) {
+	if _, ok := r.Message.(*message.AIMessage); !ok || r.Reasoning != "" || r.Logprobs != nil || len(r.Metadata) > 0 {
+		return "", false
+	}
+	switch r.FinishReason {
+	case "", "stop", "STOP", "end_turn", "stop_sequence":
+		text, ok := plainText(r.Message)
+		return text, ok && len(text) <= maxAnswerBytes && strings.TrimSpace(text) != ""
+	default:
+		return "", false
+	}
+}
+
+func plainText(msg message.Message) (string, bool) {
+	switch msg.(type) {
+	case *message.HumanMessage, *message.SystemMessage, *message.AIMessage:
+	default:
+		return "", false
+	}
+	if validate.NotNil(msg, "message") != nil {
+		return "", false
+	}
+	sm := message.ToSerializable(msg)
+	if len(sm.Metadata) > 0 || sm.Name != "" || len(sm.ToolCalls) > 0 || len(sm.Parts) != 1 || sm.Parts[0].Kind != message.PartKindText {
+		return "", false
+	}
+	text, ok := sm.Parts[0].Data["text"].(string)
+	return text, ok && utf8.ValidString(text)
+}
+
+func (m *CacheMiddleware) key(ctx context.Context, executor uint64, req *model.Request) (cacheKey, bool) {
+	if m.capacity <= 0 || m.scope == nil || req == nil || req.Stream || len(req.Tools) > 0 || req.OutputSchema != nil || len(req.Metadata) > 0 || len(req.Messages) == 0 {
+		return cacheKey{}, false
+	}
+	scope := m.scope(ctx)
+	if strings.TrimSpace(scope) == "" {
+		return cacheKey{}, false
+	}
+
+	// Prefix every field with its byte length so text cannot change where a
+	// role, turn or instruction ends. Hold only the digest after lookup.
+	h := sha256.New()
+	write := func(s string) {
+		var size [8]byte
+		binary.BigEndian.PutUint64(size[:], uint64(len(s)))
+		h.Write(size[:])
+		h.Write([]byte(s))
+	}
+	write(scope)
+	write(req.Instructions)
+	for _, msg := range req.Messages {
+		text, ok := plainText(msg)
+		if !ok {
+			return cacheKey{}, false
+		}
+		write(string(msg.Type()))
+		write(text)
+	}
+	key := cacheKey{executor: executor}
+	h.Sum(key.digest[:0])
+	return key, true
+}
+
+func (m *CacheMiddleware) lookup(key cacheKey) (*cacheEntry, uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if elem := m.entries[key]; elem != nil {
+		m.recent.MoveToFront(elem)
+		return elem.Value.(*cacheEntry), m.generation
+	}
+	return nil, m.generation
+}
+
+func (m *CacheMiddleware) store(generation uint64, entry *cacheEntry) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Clear may have invalidated this generation, or another concurrent
+	// request may already have filled the same key.
+	if m.generation != generation || m.entries[entry.key] != nil {
+		return
+	}
+	if len(m.entries) >= m.capacity {
+		oldest := m.recent.Remove(m.recent.Back()).(*cacheEntry)
+		delete(m.entries, oldest.key)
+	}
+	m.entries[entry.key] = m.recent.PushFront(entry)
+}
+
+// Clear removes all entries and prevents outstanding misses from refilling them.
 func (m *CacheMiddleware) Clear() {
-	m.cache.Clear()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.generation++
+	clear(m.entries)
+	m.recent.Init()
 }
 
-// Size returns the approximate number of cached entries.
+// Size returns the number of entries retained across all partitions.
 func (m *CacheMiddleware) Size() int {
-	count := 0
-	m.cache.Range(func(_, _ interface{}) bool {
-		count++
-		return true
-	})
-	return count
-}
-
-func (m *CacheMiddleware) lookup(key cacheKey) *model.Response {
-	data, hit := m.cache.Load(key)
-	if !hit {
-		return nil
-	}
-	var cached cachedResponse
-	if json.Unmarshal(data.([]byte), &cached) != nil || cached.Response == nil {
-		return nil
-	}
-	msg, err := message.FromSerializable(cached.Message)
-	if err != nil {
-		return nil
-	}
-	cached.Response.Message = msg
-	return cached.Response
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.entries)
 }

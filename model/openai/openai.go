@@ -212,15 +212,10 @@ func (m *Model) Generate(ctx context.Context, req *model.Request) iter.Seq2[*mod
 			return
 		}
 
-		// Handle streaming mode
 		if req.Stream {
-			if m.handleStreamingMode(ctx, params, yield) {
-				return
-			}
-			// Fall through to blocking mode if streaming fails
+			m.handleStreamingMode(ctx, params, yield)
+			return
 		}
-
-		// Handle blocking (non-streaming) mode
 		m.handleBlockingMode(ctx, params, yield)
 	}
 }
@@ -265,23 +260,21 @@ func (m *Model) prepareMessages(req *model.Request) []message.Message {
 	return messages
 }
 
-// handleStreamingMode handles streaming responses from OpenAI API.
-// Returns true if streaming was handled (success or error), false if should fall through to blocking mode.
-func (m *Model) handleStreamingMode(
-	ctx context.Context,
-	params openai.ChatCompletionNewParams,
-	yield func(*model.Response, error) bool,
-) bool {
-	streamCtx, cancel := context.WithCancel(ctx)
+// A failed streaming request must not silently start a blocking request.
+func (m *Model) handleStreamingMode(ctx context.Context, params openai.ChatCompletionNewParams, yield func(*model.Response, error) bool) {
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
-	apiStream := m.client.ChatCompletionsStreaming(streamCtx, params)
-	if apiStream.Err() != nil {
-		return false // Fall through to blocking mode
+	stream := m.client.ChatCompletionsStreaming(ctx, params)
+	if stream == nil {
+		yield(nil, model.ErrNoResponse)
+		return
 	}
-
-	m.streamGenerate(apiStream, yield, cancel)
-	return true
+	defer func() { _ = stream.Close() }()
+	if err := stream.Err(); err != nil {
+		yield(nil, err)
+		return
+	}
+	m.streamGenerate(stream, yield)
 }
 
 // handleBlockingMode handles non-streaming responses from OpenAI API.
@@ -397,11 +390,7 @@ func extractToolCalls(openaiToolCalls []openai.ChatCompletionMessageToolCallUnio
 func (m *Model) streamGenerate(
 	apiStream Stream,
 	yield func(*model.Response, error) bool,
-	cancel context.CancelFunc,
 ) {
-	defer cancel()
-	defer func() { _ = apiStream.Close() }() // Best effort close
-
 	type toolCallAccumulator struct {
 		id        string
 		typ       string
@@ -480,6 +469,13 @@ func (m *Model) streamGenerate(
 		return
 	}
 
+	textComplete := finishReason == "stop" && len(toolCalls) == 0
+	toolsComplete := finishReason == "tool_calls" && len(toolCalls) > 0
+	if !textComplete && !toolsComplete {
+		yield(nil, fmt.Errorf("openai: incomplete stream (finish_reason %q): %w", finishReason, model.ErrNoResponse))
+		return
+	}
+
 	finalText := strings.TrimSpace(textBuilder.String())
 	var parts message.Parts
 	if finalText != "" {
@@ -497,11 +493,16 @@ func (m *Model) streamGenerate(
 
 		for _, idx := range indices {
 			acc := toolCalls[int64(idx)]
+			args := strings.TrimSpace(acc.arguments.String())
+			if acc.id == "" || acc.name.Len() == 0 || !strings.HasPrefix(args, "{") || !json.Valid([]byte(args)) {
+				yield(nil, fmt.Errorf("openai: incomplete tool call: %w", model.ErrNoResponse))
+				return
+			}
 			aiMessage.ToolCalls = append(aiMessage.ToolCalls, message.ToolCall{
 				ID:        acc.id,
 				Name:      acc.name.String(),
 				Type:      acc.typ,
-				Arguments: strings.TrimSpace(acc.arguments.String()),
+				Arguments: args,
 			})
 		}
 	}

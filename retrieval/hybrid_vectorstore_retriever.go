@@ -33,10 +33,6 @@ type HybridVectorStoreRetrieverOptions struct {
 	// 0.0 = pure keyword (BM25/sparse), 1.0 = pure vector (dense).
 	// Default: 0.5 (equal weighting)
 	Alpha float64
-
-	// FusionAlgorithm specifies how to combine results.
-	// Default: RRF (Reciprocal Rank Fusion)
-	FusionAlgorithm vectorstore.FusionAlgorithm
 }
 
 // NewHybridVectorStoreRetriever creates a Retriever backed by a TextSearcher
@@ -47,10 +43,9 @@ func NewHybridVectorStoreRetriever(
 	optFns ...func(*HybridVectorStoreRetrieverOptions),
 ) Retriever {
 	opts := HybridVectorStoreRetrieverOptions{
-		K:               10,
-		MinScore:        0,
-		Alpha:           0.5,
-		FusionAlgorithm: vectorstore.FusionRRF,
+		K:        10,
+		MinScore: 0,
+		Alpha:    0.5,
 	}
 
 	for _, fn := range optFns {
@@ -67,8 +62,7 @@ func NewHybridVectorStoreRetriever(
 				Filter:    opts.Filter,
 				Namespace: opts.Namespace,
 			},
-			Alpha:           opts.Alpha,
-			FusionAlgorithm: opts.FusionAlgorithm,
+			Alpha: opts.Alpha,
 		},
 	}
 }
@@ -130,12 +124,5 @@ func WithHybridNamespace(namespace string) func(*HybridVectorStoreRetrieverOptio
 func WithAlpha(alpha float64) func(*HybridVectorStoreRetrieverOptions) {
 	return func(o *HybridVectorStoreRetrieverOptions) {
 		o.Alpha = alpha
-	}
-}
-
-// WithFusionAlgorithm sets the algorithm for combining search results.
-func WithFusionAlgorithm(algo vectorstore.FusionAlgorithm) func(*HybridVectorStoreRetrieverOptions) {
-	return func(o *HybridVectorStoreRetrieverOptions) {
-		o.FusionAlgorithm = algo
 	}
 }

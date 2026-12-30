@@ -295,7 +295,7 @@ func TestCheckpointingSaveAndRestore(t *testing.T) {
 		return graph.Set(counterKey, counter+1).To(graph.END)
 	}, graph.END)
 	g.Start("increment")
-	g.WithCheckpointer(checkpointer, "test-run")
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, "test-run")
 
 	compiled, err := g.Build()
 	if err != nil {
@@ -327,7 +327,7 @@ func TestCheckpointingAutoRestore(t *testing.T) {
 	checkpointer := checkpoint.NewInMemoryCheckpointer()
 
 	// Pre-save a checkpoint with counter=100
-	preCheckpoint := &checkpoint.Checkpoint{
+	preCheckpoint := &checkpoint.Checkpoint{Turn: checkpoint.Turn{Limit: graph.DefaultMaxSteps}, Workflow: checkpoint.Workflow{Name: "test", Revision: 1}, NextNodes: []string{"read"},
 		RunID:     "restore-test",
 		Superstep: 1,
 		State: map[string]any{
@@ -348,7 +348,7 @@ func TestCheckpointingAutoRestore(t *testing.T) {
 		return graph.To(graph.END)
 	}, graph.END)
 	g.Start("read")
-	g.WithCheckpointer(checkpointer, "restore-test")
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, "restore-test")
 
 	compiled, err := g.Build()
 	if err != nil {
@@ -384,7 +384,7 @@ func TestCheckpointingWithInterval(t *testing.T) {
 		return graph.Set(counterKey, 3).To(graph.END)
 	}, graph.END)
 	g.Start("step1")
-	g.WithCheckpointer(checkpointer, "interval-test")
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, "interval-test")
 
 	compiled, err := g.Build()
 	if err != nil {
@@ -413,7 +413,7 @@ func TestCheckpointingWithPendingWrites(t *testing.T) {
 		counterKey := graph.NewKey[int]("counter")
 		checkpointer := checkpoint.NewInMemoryCheckpointer()
 
-		pendingCheckpoint := &checkpoint.Checkpoint{
+		pendingCheckpoint := &checkpoint.Checkpoint{Turn: checkpoint.Turn{Limit: graph.DefaultMaxSteps}, Workflow: checkpoint.Workflow{Name: "test", Revision: 1}, CompletedNodes: []string{"writer"}, NextNodes: []string{"read"},
 			RunID:     "pending-test",
 			Superstep: 1,
 			State: map[string]any{
@@ -437,7 +437,9 @@ func TestCheckpointingWithPendingWrites(t *testing.T) {
 			return graph.To(graph.END)
 		}, graph.END)
 		g.Start("read")
-		g.WithCheckpointer(checkpointer, "pending-test")
+		g.Node("writer", func(context.Context, graph.Scope) (*graph.Command, error) { panic("replayed prepared work") }, "read")
+		g.Start("writer")
+		g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, "pending-test")
 
 		compiled, err := g.Build()
 		if err != nil {
@@ -465,7 +467,7 @@ func TestCheckpointingWithPendingWrites(t *testing.T) {
 			return graph.Set(counterKey, counter+1).To(graph.END)
 		}, graph.END)
 		g.Start("writer")
-		g.WithCheckpointer(recorder, "provenance-run")
+		g.WithWorkflow("test", 1).WithCheckpointer(recorder, "provenance-run")
 
 		compiled, err := g.Build()
 		if err != nil {
@@ -538,7 +540,7 @@ func TestResumeMergesInput(t *testing.T) {
 	}, graph.END)
 
 	g.Start("A")
-	g.WithCheckpointer(checkpointer, runID)
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, runID)
 
 	compiled, err := g.Build()
 	require.NoError(t, err)
@@ -552,10 +554,11 @@ func TestResumeMergesInput(t *testing.T) {
 	require.Equal(t, []string{"hi", "A executed", "B executed"}, capturedMessages)
 	require.Equal(t, 3, capturedCount)
 
-	// Second run with Resume - should merge with checkpoint state
-	for _, err := range compiled.Resume(context.Background(), runID,
-		graph.WithStateUpdates(map[string]any{messagesKey.Name(): []string{"new message"}}),
-	) {
+	// A new turn requires the exact terminal step the caller observed.
+	head, err := checkpointer.Load(t.Context(), runID)
+	require.NoError(t, err)
+	require.True(t, head.Finished)
+	for _, err := range compiled.Continue(context.Background(), runID, head.Superstep, map[string]any{messagesKey.Name(): []string{"new message"}}) {
 		require.NoError(t, err)
 	}
 
@@ -669,7 +672,7 @@ func TestInterruptWithApproval(t *testing.T) {
 	}, graph.END)
 	g.InterruptBefore("sensitive")
 	g.Start("sensitive")
-	g.WithCheckpointer(checkpointer, runID)
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, runID)
 
 	compiled, err := g.Build()
 	if err != nil {
@@ -1228,7 +1231,7 @@ func TestTwoPhaseCommitProtocol(t *testing.T) {
 		return graph.Set(counterKey, counter+5).To(graph.END)
 	}, graph.END)
 	g.Start("step1")
-	g.WithCheckpointer(checkpointer, "2pc-test")
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, "2pc-test")
 
 	compiled, err := g.Build()
 	if err != nil {
@@ -1255,7 +1258,7 @@ func TestTwoPhaseCommitProtocol(t *testing.T) {
 	}
 }
 
-func TestResumeRequiresManagedValues(t *testing.T) {
+func TestContinueRequiresManagedValues(t *testing.T) {
 	resultKey := graph.NewKey[string]("result")
 	checkpointer := checkpoint.NewInMemoryCheckpointer()
 	const runID = "managed-values-resume"
@@ -1267,7 +1270,7 @@ func TestResumeRequiresManagedValues(t *testing.T) {
 		return graph.Set(resultKey, "ok").To(graph.END)
 	}, graph.END)
 	g.Start("emit")
-	g.WithCheckpointer(checkpointer, runID)
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, runID)
 
 	compiled, err := g.Build()
 	if err != nil {
@@ -1293,7 +1296,7 @@ func TestResumeRequiresManagedValues(t *testing.T) {
 	}
 
 	var resumeErr error
-	for _, err := range compiled.Resume(ctx, runID) {
+	for _, err := range compiled.Continue(ctx, runID, cp.Superstep, map[string]any{"result": "again"}) {
 		if err != nil {
 			resumeErr = err
 			break
@@ -1308,7 +1311,7 @@ func TestResumeRequiresManagedValues(t *testing.T) {
 	}
 }
 
-func TestResumeManagedValueRehydrate(t *testing.T) {
+func TestContinueManagedValueRehydrate(t *testing.T) {
 	resultKey := graph.NewKey[string]("result")
 	checkpointer := checkpoint.NewInMemoryCheckpointer()
 	const runID = "managed-values-rehydrate"
@@ -1327,7 +1330,7 @@ func TestResumeManagedValueRehydrate(t *testing.T) {
 		return graph.Set(resultKey, "ok").To(graph.END)
 	}, graph.END)
 	g.Start("emit")
-	g.WithCheckpointer(checkpointer, runID)
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, runID)
 
 	compiled, err := g.Build()
 	if err != nil {
@@ -1345,7 +1348,12 @@ func TestResumeManagedValueRehydrate(t *testing.T) {
 	}
 
 	rehydrateCalls.Store(0)
-	for _, err := range compiled.Resume(ctx, runID,
+	cp, err := checkpointer.Load(ctx, runID)
+	require.NoError(t, err)
+	_, err = graph.Collect(compiled.Resume(ctx, runID, graph.WithManagedValues(session)))
+	require.NoError(t, err)
+	require.Zero(t, rehydrateCalls.Load())
+	for _, err := range compiled.Continue(ctx, runID, cp.Superstep, map[string]any{"result": "again"},
 		graph.WithManagedValues(session),
 	) {
 		if err != nil {
@@ -1399,7 +1407,7 @@ func TestEmptySliceInputTreatedAsZero(t *testing.T) {
 	checkpointer := checkpoint.NewInMemoryCheckpointer()
 
 	// Pre-save a checkpoint with messages
-	preCheckpoint := &checkpoint.Checkpoint{
+	preCheckpoint := &checkpoint.Checkpoint{Turn: checkpoint.Turn{Limit: graph.DefaultMaxSteps}, Workflow: checkpoint.Workflow{Name: "test", Revision: 1}, NextNodes: []string{"read"},
 		RunID:     "slice-test",
 		Superstep: 1,
 		State: map[string]any{
@@ -1420,7 +1428,7 @@ func TestEmptySliceInputTreatedAsZero(t *testing.T) {
 		return graph.To(graph.END)
 	}, graph.END)
 	g.Start("read")
-	g.WithCheckpointer(checkpointer, "slice-test")
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, "slice-test")
 
 	compiled, err := g.Build()
 	if err != nil {
@@ -1684,7 +1692,7 @@ func TestResumePreservesCheckpointState(t *testing.T) {
 	runID := "map-test"
 
 	// Pre-save a checkpoint with data
-	preCheckpoint := &checkpoint.Checkpoint{
+	preCheckpoint := &checkpoint.Checkpoint{Turn: checkpoint.Turn{Limit: graph.DefaultMaxSteps}, Workflow: checkpoint.Workflow{Name: "test", Revision: 1}, NextNodes: []string{"read"},
 		RunID:     runID,
 		Superstep: 1,
 		State: map[string]any{
@@ -1705,7 +1713,7 @@ func TestResumePreservesCheckpointState(t *testing.T) {
 		return graph.To(graph.END)
 	}, graph.END)
 	g.Start("read")
-	g.WithCheckpointer(checkpointer, runID)
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, runID)
 
 	compiled, err := g.Build()
 	if err != nil {
@@ -1731,7 +1739,7 @@ func TestRunPreservesExistingCheckpoint(t *testing.T) {
 	checkpointer := checkpoint.NewInMemoryCheckpointer()
 
 	// Pre-save a checkpoint with data
-	preCheckpoint := &checkpoint.Checkpoint{
+	preCheckpoint := &checkpoint.Checkpoint{Turn: checkpoint.Turn{Limit: graph.DefaultMaxSteps}, Workflow: checkpoint.Workflow{Name: "test", Revision: 1}, NextNodes: []string{"read"},
 		RunID:     "overwrite-test",
 		Superstep: 1,
 		State: map[string]any{
@@ -1752,7 +1760,7 @@ func TestRunPreservesExistingCheckpoint(t *testing.T) {
 		return graph.To(graph.END)
 	}, graph.END)
 	g.Start("read")
-	g.WithCheckpointer(checkpointer, "overwrite-test")
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, "overwrite-test")
 
 	compiled, err := g.Build()
 	if err != nil {
@@ -1777,7 +1785,7 @@ func TestCheckpointStateInjectionPrevented(t *testing.T) {
 	checkpointer := checkpoint.NewInMemoryCheckpointer()
 
 	// Pre-save a checkpoint with an INJECTED key not declared in the graph
-	maliciousCheckpoint := &checkpoint.Checkpoint{
+	maliciousCheckpoint := &checkpoint.Checkpoint{Turn: checkpoint.Turn{Limit: graph.DefaultMaxSteps}, Workflow: checkpoint.Workflow{Name: "test", Revision: 1}, NextNodes: []string{"read"},
 		RunID:     "injection-test",
 		Superstep: 1,
 		State: map[string]any{
@@ -1796,7 +1804,7 @@ func TestCheckpointStateInjectionPrevented(t *testing.T) {
 		return graph.To(graph.END)
 	}, graph.END)
 	g.Start("read")
-	g.WithCheckpointer(checkpointer, "injection-test")
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, "injection-test")
 
 	compiled, err := g.Build()
 	if err != nil {

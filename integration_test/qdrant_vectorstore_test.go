@@ -125,8 +125,6 @@ func TestQdrantVectorStore_Namespaces(t *testing.T) {
 	endpoint, cleanup := setupQdrantContainer(t, ctx)
 	defer cleanup()
 
-	embedder := embedding.NewSimpleEmbedder(4)
-
 	store, err := vsqdrant.NewFromAddr(
 		endpoint,
 		vsqdrant.WithCollectionName("namespace_test"),
@@ -136,62 +134,35 @@ func TestQdrantVectorStore_Namespaces(t *testing.T) {
 	require.NoError(t, err)
 	defer store.Close()
 
-	// Add documents to namespace A
-	docsA := []vectorstore.Document{
-		{ID: "a1", Content: "Document in namespace A"},
-		{ID: "a2", Content: "Another document in namespace A"},
+	v := embedding.Vector{1, 0, 0, 0}
+	names := []string{"a-b", "ab", "", "a/B"}
+	for _, ns := range names {
+		docs := []vectorstore.Document{{ID: "same", Content: "in:" + ns, Embedding: v, Metadata: vectorstore.Metadata{"n": 7, "x.y": true, "_id": "forged", "content": "fake", "agentmeshScope": "wrong"}}}
+		require.NoError(t, store.Add(ctx, docs, func(o *vectorstore.AddOptions) { o.Namespace = ns }))
 	}
-	for i := range docsA {
-		emb, err := embedder.Embed(ctx, docsA[i].Content)
+	check := func(ns string, filter vectorstore.Filter, want bool) {
+		t.Helper()
+		hits, err := store.Search(ctx, v, vectorstore.SearchOptions{Namespace: ns, Filter: filter, IncludeEmbeddings: true})
 		require.NoError(t, err)
-		docsA[i].Embedding = emb
+		if !want {
+			require.Empty(t, hits)
+			return
+		}
+		require.Len(t, hits, 1)
+		require.Equal(t, "in:"+ns, hits[0].Content)
+		require.Equal(t, "same", hits[0].ID)
+		require.Equal(t, "forged", hits[0].Metadata["_id"])
+		require.Equal(t, []float32(v), []float32(hits[0].Embedding))
 	}
-	err = store.Add(ctx, docsA, func(o *vectorstore.AddOptions) {
-		o.Namespace = "ns_a"
-	})
-	require.NoError(t, err)
-
-	// Add documents to namespace B
-	docsB := []vectorstore.Document{
-		{ID: "b1", Content: "Document in namespace B"},
+	for _, ns := range names {
+		check(ns, nil, true)
 	}
-	for i := range docsB {
-		emb, err := embedder.Embed(ctx, docsB[i].Content)
-		require.NoError(t, err)
-		docsB[i].Embedding = emb
+	require.NoError(t, store.Delete(ctx, []string{"same"}, names[0]))
+	for i, ns := range names {
+		check(ns, nil, i != 0)
+		check(ns, vectorstore.And(vectorstore.In("n", 6, 7), vectorstore.Eq("x.y", true)), i != 0)
+		check(ns, vectorstore.Eq("n", "7"), false)
 	}
-	err = store.Add(ctx, docsB, func(o *vectorstore.AddOptions) {
-		o.Namespace = "ns_b"
-	})
-	require.NoError(t, err)
-
-	// Search in namespace A
-	queryEmb, err := embedder.Embed(ctx, "document")
-	require.NoError(t, err)
-
-	results, err := store.Search(ctx, queryEmb, vectorstore.SearchOptions{
-		K:         10,
-		Namespace: "ns_a",
-	})
-	require.NoError(t, err)
-	assert.Len(t, results, 2)
-
-	// Search in namespace B
-	results, err = store.Search(ctx, queryEmb, vectorstore.SearchOptions{
-		K:         10,
-		Namespace: "ns_b",
-	})
-	require.NoError(t, err)
-	assert.Len(t, results, 1)
-
-	// Search without namespace returns all (in default collection)
-	results, err = store.Search(ctx, queryEmb, vectorstore.SearchOptions{
-		K: 10,
-	})
-	require.NoError(t, err)
-	// This returns 0 because we stored them in namespaced collections
-	// The default collection has no documents
-	assert.Len(t, results, 0)
 }
 
 func TestQdrantVectorStore_IndexOperations(t *testing.T) {

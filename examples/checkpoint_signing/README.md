@@ -4,7 +4,7 @@ The in-memory store signs snapshots and verifies them on read. Inspect the final
 and its verification result. Keep the signing key outside the store. A valid signature
 alone cannot establish that the reader is authorized or that a record is current.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/checkpoint_signing

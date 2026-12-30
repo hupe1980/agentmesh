@@ -17,17 +17,18 @@ const (
 	StateClosed CircuitState = iota
 	// StateOpen rejects all requests.
 	StateOpen
-	// StateHalfOpen allows limited requests to test recovery.
+	// StateHalfOpen allows a single batch to test recovery.
 	StateHalfOpen
 )
 
-// CircuitBreakerMiddleware implements circuit breaker pattern for tool execution.
-// Prevents cascading failures by stopping execution when error rate is high.
+// CircuitBreakerMiddleware opens after consecutive batch failures.
+// After the cooldown one probe can run. A failed probe reopens the circuit.
 type CircuitBreakerMiddleware struct {
 	maxFailures  int
 	resetTimeout time.Duration
 	mu           sync.Mutex
 	state        CircuitState
+	generation   uint64
 	failures     int
 	lastFailTime time.Time
 }
@@ -44,73 +45,55 @@ func NewCircuitBreakerMiddleware(maxFailures int, resetTimeout time.Duration) *C
 // Wrap wraps the tool executor with circuit breaker logic.
 func (m *CircuitBreakerMiddleware) Wrap(next tool.Executor) tool.Executor {
 	return tool.WrapFunc(func(ctx context.Context, calls []tool.Call) ([]tool.ExecutionResult, error) {
-		m.mu.Lock()
-
-		if m.state == StateOpen && time.Since(m.lastFailTime) > m.resetTimeout {
-			m.state = StateHalfOpen
-			m.failures = 0
+		if err := ctx.Err(); err != nil {
+			return skippedResults(calls, err), err
 		}
-
-		// Reject if circuit is open
-		if m.state == StateOpen {
-			m.mu.Unlock()
-			results := make([]tool.ExecutionResult, len(calls))
-			for i := range calls {
-				results[i] = tool.ExecutionResult{
-					Error: ErrCircuitBreakerOpen,
-				}
-			}
-			return results, nil
+		generation, ok := m.admit()
+		if !ok {
+			return skippedResults(calls, ErrCircuitBreakerOpen), ErrCircuitBreakerOpen
 		}
-
-		m.mu.Unlock()
-
-		// Execute
 		results, err := next.Execute(ctx, calls)
-		if err != nil {
-			m.recordFailure()
-			return results, err
-		}
-
-		hasErrors := false
+		failed := err != nil
 		for _, result := range results {
 			if result.Error != nil {
-				hasErrors = true
+				failed = true
 				break
 			}
 		}
-
-		if hasErrors {
-			m.recordFailure()
-		} else {
-			m.recordSuccess()
-		}
-
-		return results, nil
+		m.record(generation, failed)
+		return results, err
 	})
 }
 
-// recordFailure records a failure and potentially opens the circuit.
-func (m *CircuitBreakerMiddleware) recordFailure() {
+func (m *CircuitBreakerMiddleware) admit() (uint64, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	m.failures++
-	m.lastFailTime = time.Now()
-
-	if m.failures >= m.maxFailures {
-		m.state = StateOpen
+	if m.state == StateHalfOpen || m.state == StateOpen && time.Since(m.lastFailTime) < m.resetTimeout {
+		return 0, false
 	}
+	if m.state == StateOpen {
+		m.state = StateHalfOpen
+	}
+	return m.generation, true
 }
 
-// recordSuccess records a success and potentially closes the circuit.
-func (m *CircuitBreakerMiddleware) recordSuccess() {
+func (m *CircuitBreakerMiddleware) record(generation uint64, failed bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	if m.state == StateHalfOpen {
+	// A batch admitted before opening or Reset cannot settle a later probe.
+	if generation != m.generation {
+		return
+	}
+	if !failed {
 		m.state = StateClosed
 		m.failures = 0
+		return
+	}
+	m.failures++
+	if m.state == StateHalfOpen || m.failures >= m.maxFailures {
+		m.state = StateOpen
+		m.lastFailTime = time.Now()
+		m.generation++
 	}
 }
 
@@ -126,6 +109,7 @@ func (m *CircuitBreakerMiddleware) Reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.state = StateClosed
+	m.generation++
 	m.failures = 0
 }
 

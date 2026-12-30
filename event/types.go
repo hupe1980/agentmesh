@@ -10,6 +10,9 @@ type Event struct {
 	Timestamp time.Time `json:"timestamp"`
 	RunID     string    `json:"run_id,omitempty"`
 
+	// Attempt orders observed invocations within this process.
+	Attempt uint64 `json:"attempt,omitempty"`
+
 	// Execution context
 	Superstep int    `json:"superstep,omitempty"`
 	Node      string `json:"node,omitempty"` // Node name (for graph events)
@@ -65,6 +68,8 @@ const (
 	EventCheckpointSave    Type = "checkpoint.save"
 	EventCheckpointLoad    Type = "checkpoint.load"
 	EventCheckpointError   Type = "checkpoint.error"
-	EventInterrupt         Type = "interrupt"
-	EventResume            Type = "resume"
+	// EventInterrupt carries phase, pending count and durability, without a decision token.
+	EventInterrupt Type = "interrupt"
+	// EventResume marks accepted recovery. Deliberate new turns emit EventGraphStart.
+	EventResume Type = "resume"
 )

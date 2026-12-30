@@ -75,7 +75,7 @@ func basicEncryptionExample(ctx context.Context) {
 	}, graph.END)
 
 	g.Start("secure_node")
-	g.WithCheckpointer(encryptedCheckpointer, "encrypted-run-001")
+	g.WithWorkflow("checkpoint-encryption", 1).WithCheckpointer(encryptedCheckpointer, "encrypted-run-001")
 
 	compiled, err := g.Build()
 	if err != nil {

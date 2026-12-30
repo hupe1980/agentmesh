@@ -4,7 +4,7 @@ Compare the counter and status saved at different steps of the same run. Reading
 earlier snapshot leaves the current run unchanged. Restoring application state cannot
 undo an external operation.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/time_travel

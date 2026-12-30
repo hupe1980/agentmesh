@@ -78,7 +78,6 @@ func TestNewHybridVectorStoreRetriever(t *testing.T) {
 	hvr := retriever.(*HybridVectorStoreRetriever)
 	assert.Equal(t, 10, hvr.searchOpts.K)
 	assert.Equal(t, 0.5, hvr.searchOpts.Alpha)
-	assert.Equal(t, vectorstore.FusionRRF, hvr.searchOpts.FusionAlgorithm)
 }
 
 func TestNewHybridVectorStoreRetriever_WithOptions(t *testing.T) {
@@ -90,7 +89,6 @@ func TestNewHybridVectorStoreRetriever_WithOptions(t *testing.T) {
 		WithHybridMinScore(0.7),
 		WithHybridNamespace("test-ns"),
 		WithAlpha(0.8),
-		WithFusionAlgorithm(vectorstore.FusionRelativeScore),
 		WithHybridFilter(vectorstore.Filter{"category": "test"}),
 	)
 
@@ -99,7 +97,6 @@ func TestNewHybridVectorStoreRetriever_WithOptions(t *testing.T) {
 	assert.Equal(t, 0.7, hvr.searchOpts.MinScore)
 	assert.Equal(t, "test-ns", hvr.searchOpts.Namespace)
 	assert.Equal(t, 0.8, hvr.searchOpts.Alpha)
-	assert.Equal(t, vectorstore.FusionRelativeScore, hvr.searchOpts.FusionAlgorithm)
 	assert.Equal(t, "test", hvr.searchOpts.Filter["category"])
 }
 

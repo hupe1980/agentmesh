@@ -6,12 +6,13 @@ import (
 
 // RunAnalytics contains comprehensive analytics for a graph execution run.
 type RunAnalytics struct {
+	Truncated bool          `json:"truncated,omitempty"`
 	RunID     string        `json:"run_id"`
 	GraphID   string        `json:"graph_id"`
 	StartTime time.Time     `json:"start_time"`
 	EndTime   time.Time     `json:"end_time"`
 	Duration  time.Duration `json:"duration"`
-	Status    string        `json:"status"` // completed, failed, canceled
+	Status    string        `json:"status"`
 
 	// Cost metrics
 	TotalCost   float64            `json:"total_cost"`

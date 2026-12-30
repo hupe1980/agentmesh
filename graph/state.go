@@ -3,6 +3,7 @@ package graph
 import (
 	"maps"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -408,6 +409,13 @@ func (s *BSPState) Snapshot() map[string]any {
 	snapshot := make(map[string]any, len(s.committed))
 	maps.Copy(snapshot, s.committed)
 	return snapshot
+}
+
+// committedKeys reports names without copying state values into an event.
+func (s *BSPState) committedKeys() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Sorted(maps.Keys(s.committed))
 }
 
 // GetCommitted returns a value from committed state.

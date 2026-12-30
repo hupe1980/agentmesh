@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/hupe1980/agentmesh/embedding"
@@ -93,7 +94,10 @@ func NewFromPool(ctx context.Context, pool Pool, optFns ...Option) (*Store, erro
 		fn(&opts)
 	}
 
-	// Enable pgvector extension
+	if err := validateTable(opts.TableName); err != nil {
+		return nil, err
+	}
+
 	_, err := pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS vector")
 	if err != nil {
 		return nil, fmt.Errorf("failed to enable vector extension: %w", err)
@@ -106,7 +110,7 @@ func NewFromPool(ctx context.Context, pool Pool, optFns ...Option) (*Store, erro
 
 	// Auto-create table if configured
 	if opts.AutoCreateTable && opts.Dimensions > 0 {
-		if err := store.ensureTable(ctx, opts.TableName, opts.Dimensions, opts.Metric); err != nil {
+		if err := store.CreateIndex(ctx, opts.TableName, opts.Dimensions, opts.Metric); err != nil {
 			return nil, err
 		}
 	}
@@ -130,50 +134,11 @@ func New(ctx context.Context, connString string, optFns ...Option) (*Store, erro
 	return store, nil
 }
 
-// ensureTable creates a table if it doesn't exist.
-func (s *Store) ensureTable(ctx context.Context, name string, dims int, metric embedding.Metric) error {
-	// Create table
-	createSQL := fmt.Sprintf(`
-		CREATE TABLE IF NOT EXISTS %s (
-			id TEXT PRIMARY KEY,
-			content TEXT,
-			embedding vector(%d),
-			metadata JSONB,
-			namespace TEXT DEFAULT '',
-			created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-		)
-	`, sanitizeIdentifier(name), dims)
-
-	_, err := s.pool.Exec(ctx, createSQL)
-	if err != nil {
-		return fmt.Errorf("failed to create table %q: %w", name, err)
+// PostgreSQL silently truncates long identifiers in a standard build.
+func validateTable(name string) error {
+	if name == "" || len(name) > 63 || !utf8.ValidString(name) || strings.ContainsRune(name, 0) {
+		return fmt.Errorf("pgvector: invalid table name %q", name)
 	}
-
-	// Create index for vector similarity search
-	indexName := fmt.Sprintf("%s_embedding_idx", name)
-	opClass := metricToOpClass(metric)
-
-	indexSQL := fmt.Sprintf(`
-		CREATE INDEX IF NOT EXISTS %s ON %s 
-		USING ivfflat (embedding %s)
-		WITH (lists = 100)
-	`, sanitizeIdentifier(indexName), sanitizeIdentifier(name), opClass)
-
-	_, err = s.pool.Exec(ctx, indexSQL)
-	if err != nil {
-		// IVFFlat index requires data, try HNSW instead
-		indexSQL = fmt.Sprintf(`
-			CREATE INDEX IF NOT EXISTS %s ON %s 
-			USING hnsw (embedding %s)
-		`, sanitizeIdentifier(indexName), sanitizeIdentifier(name), opClass)
-		_, err = s.pool.Exec(ctx, indexSQL)
-		if err != nil {
-			// Index creation failed, but table exists - continue without index
-			// This is acceptable for small datasets
-			return nil //nolint:nilerr // Table exists, index is optional
-		}
-	}
-
 	return nil
 }
 
@@ -190,16 +155,14 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 		fn(&opts)
 	}
 
-	tableName := s.tableName(opts.Namespace)
-
-	// Auto-create table if enabled
-	if s.opts.AutoCreateTable && s.opts.Dimensions > 0 {
-		if err := s.ensureTable(ctx, tableName, s.opts.Dimensions, s.opts.Metric); err != nil {
-			return err
-		}
+	statement := fmt.Sprintf(`INSERT INTO %s (id, content, embedding, metadata, namespace, created_at)
+ VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (namespace,id) `, pgx.Identifier{s.opts.TableName}.Sanitize())
+	if opts.Upsert {
+		statement += `DO UPDATE SET content=EXCLUDED.content, embedding=EXCLUDED.embedding,
+ metadata=EXCLUDED.metadata, created_at=EXCLUDED.created_at`
+	} else {
+		statement += "DO NOTHING"
 	}
-
-	// Use batch insert
 	batch := &pgx.Batch{}
 	now := time.Now()
 
@@ -221,62 +184,39 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 
 		vec := pgvector.NewVector(doc.Embedding)
 
-		sql := fmt.Sprintf(`
-			INSERT INTO %s (id, content, embedding, metadata, namespace, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6)
-			ON CONFLICT (id) DO UPDATE SET
-				content = EXCLUDED.content,
-				embedding = EXCLUDED.embedding,
-				metadata = EXCLUDED.metadata,
-				created_at = EXCLUDED.created_at
-		`, sanitizeIdentifier(tableName))
-
-		batch.Queue(sql, id, doc.Content, vec, metadataJSON, opts.Namespace, ts)
+		batch.Queue(statement, id, doc.Content, vec, metadataJSON, opts.Namespace, ts)
 	}
 
 	results := s.pool.SendBatch(ctx, batch)
-	defer func() { _ = results.Close() }()
-
 	for range docs {
 		if _, err := results.Exec(); err != nil {
+			_ = results.Close()
 			return fmt.Errorf("failed to insert document: %w", err)
 		}
 	}
-
-	return nil
+	return results.Close()
 }
 
 // Search finds documents similar to the query embedding.
 func (s *Store) Search(ctx context.Context, queryEmbedding embedding.Vector, opts vectorstore.SearchOptions) ([]vectorstore.Document, error) {
 	opts.Normalize()
-	tableName := s.tableName(opts.Namespace)
-
-	vec := pgvector.NewVector(queryEmbedding)
-	distanceOp := metricToOperator(s.opts.Metric)
-
-	// Build query - pre-allocate for namespace + filter entries
-	conditions := make([]string, 0, 1+len(opts.Filter))
-	args := make([]any, 0, 1+1+len(opts.Filter)*2)
-
-	args = append(args, vec)
-	argIdx := 2
-
-	if opts.Namespace != "" {
-		conditions = append(conditions, fmt.Sprintf("namespace = $%d", argIdx))
-		args = append(args, opts.Namespace)
-		argIdx++
+	if err := opts.Filter.Validate(); err != nil {
+		return nil, err
 	}
-
-	// Add metadata filters
-	for k, v := range opts.Filter {
-		conditions = append(conditions, fmt.Sprintf("metadata->>$%d = $%d", argIdx, argIdx+1))
-		args = append(args, k, fmt.Sprintf("%v", v))
-		argIdx += 2
-	}
-
-	whereClause := ""
-	if len(conditions) > 0 {
-		whereClause = "WHERE " + strings.Join(conditions, " AND ")
+	args := []any{pgvector.NewVector(queryEmbedding), opts.Namespace, opts.K}
+	conditions := []string{"namespace = $2"}
+	for key, v := range opts.Filter {
+		values, ok := v.([]any)
+		if !ok {
+			values = []any{v}
+		}
+		raw, err := json.Marshal(values)
+		if err != nil {
+			return nil, err
+		}
+		// Compare JSON values directly so the number 7 cannot match the string "7".
+		conditions = append(conditions, fmt.Sprintf("metadata -> $%d::text IN (SELECT jsonb_array_elements($%d::jsonb))", len(args)+1, len(args)+2))
+		args = append(args, key, string(raw))
 	}
 
 	// Build select columns
@@ -285,13 +225,9 @@ func (s *Store) Search(ctx context.Context, queryEmbedding embedding.Vector, opt
 		selectCols = "id, content, embedding, metadata, namespace, created_at"
 	}
 
-	query := fmt.Sprintf(`
-		SELECT %s, (embedding %s $1) as distance
-		FROM %s
-		%s
-		ORDER BY embedding %s $1
-		LIMIT %d
-	`, selectCols, distanceOp, sanitizeIdentifier(tableName), whereClause, distanceOp, opts.K)
+	query := fmt.Sprintf(`SELECT %s, (embedding %s $1) AS distance
+ FROM %s WHERE %s ORDER BY distance, id LIMIT $3`,
+		selectCols, metricToOperator(s.opts.Metric), pgx.Identifier{s.opts.TableName}.Sanitize(), strings.Join(conditions, " AND "))
 
 	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
@@ -364,21 +300,8 @@ func (s *Store) Delete(ctx context.Context, ids []string, namespace string) erro
 		return nil
 	}
 
-	tableName := s.tableName(namespace)
-
-	// Build placeholders
-	placeholders := make([]string, len(ids))
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		placeholders[i] = fmt.Sprintf("$%d", i+1)
-		args[i] = id
-	}
-
-	query := fmt.Sprintf("DELETE FROM %s WHERE id IN (%s)",
-		sanitizeIdentifier(tableName),
-		strings.Join(placeholders, ", "))
-
-	_, err := s.pool.Exec(ctx, query, args...)
+	query := fmt.Sprintf("DELETE FROM %s WHERE namespace = $1 AND id = ANY($2::text[])", pgx.Identifier{s.opts.TableName}.Sanitize())
+	_, err := s.pool.Exec(ctx, query, namespace, ids)
 	if err != nil {
 		return fmt.Errorf("failed to delete documents: %w", err)
 	}
@@ -392,14 +315,36 @@ func (s *Store) Close() error {
 	return nil
 }
 
-// CreateIndex creates a new table with vector column.
-func (s *Store) CreateIndex(ctx context.Context, name string, dims int, metric embedding.Metric) error {
-	return s.ensureTable(ctx, name, dims, metric)
+// CreateIndex creates an exact-search table. Install an approximate index
+// separately after evaluating recall on representative filtered queries.
+func (s *Store) CreateIndex(ctx context.Context, name string, dims int, _ embedding.Metric) error {
+	if err := validateTable(name); err != nil {
+		return err
+	}
+	if dims <= 0 {
+		return fmt.Errorf("pgvector: dimensions must be positive")
+	}
+	query := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+   namespace TEXT COLLATE "C" NOT NULL DEFAULT '',
+   id TEXT COLLATE "C" NOT NULL,
+   content TEXT NOT NULL,
+   embedding vector(%d) NOT NULL,
+   metadata JSONB,
+   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+   PRIMARY KEY (namespace, id)
+ )`, pgx.Identifier{name}.Sanitize(), dims)
+	if _, err := s.pool.Exec(ctx, query); err != nil {
+		return fmt.Errorf("failed to create table %q: %w", name, err)
+	}
+	return nil
 }
 
 // DeleteIndex removes a table and all its data.
 func (s *Store) DeleteIndex(ctx context.Context, name string) error {
-	query := fmt.Sprintf("DROP TABLE IF EXISTS %s", sanitizeIdentifier(name))
+	if err := validateTable(name); err != nil {
+		return err
+	}
+	query := fmt.Sprintf("DROP TABLE IF EXISTS %s", pgx.Identifier{name}.Sanitize())
 	_, err := s.pool.Exec(ctx, query)
 	if err != nil {
 		return fmt.Errorf("failed to drop table %q: %w", name, err)
@@ -413,7 +358,7 @@ func (s *Store) ListIndexes(ctx context.Context) ([]string, error) {
 		SELECT DISTINCT table_name 
 		FROM information_schema.columns 
 		WHERE udt_name = 'vector' 
-		AND table_schema = 'public'
+		AND table_schema = current_schema()
 	`
 
 	rows, err := s.pool.Query(ctx, query)
@@ -431,39 +376,7 @@ func (s *Store) ListIndexes(ctx context.Context) ([]string, error) {
 		tables = append(tables, name)
 	}
 
-	return tables, nil
-}
-
-// tableName returns the table name, using namespace as suffix if provided.
-func (s *Store) tableName(namespace string) string {
-	if namespace == "" {
-		return s.opts.TableName
-	}
-	return s.opts.TableName + "_" + namespace
-}
-
-// Helper functions
-
-func sanitizeIdentifier(name string) string {
-	// Basic SQL injection prevention - only allow alphanumeric and underscore
-	var result strings.Builder
-	for _, r := range name {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
-			result.WriteRune(r)
-		}
-	}
-	return result.String()
-}
-
-func metricToOpClass(metric embedding.Metric) string {
-	switch metric {
-	case embedding.Euclidean:
-		return "vector_l2_ops"
-	case embedding.DotProduct:
-		return "vector_ip_ops"
-	default: // Cosine
-		return "vector_cosine_ops"
-	}
+	return tables, rows.Err()
 }
 
 func metricToOperator(metric embedding.Metric) string {

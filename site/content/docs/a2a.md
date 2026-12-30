@@ -9,9 +9,9 @@ example = "a2a_integration"
 
 ## Follow a request
 
-The [server](https://github.com/hupe1980/agentmesh/blob/v0.1.0/examples/a2a_integration/server/main.go) creates a
+The [server](https://github.com/hupe1980/agentmesh/blob/v0.2.0/examples/a2a_integration/server/main.go) creates a
 ReAct graph and adapts it with `a2a.NewExecutor(compiled)`. An A2A request
-handler translates protocol messages to graph input. The [client](https://github.com/hupe1980/agentmesh/blob/v0.1.0/examples/a2a_integration/client/main.go)
+handler translates protocol messages to graph input. The [client](https://github.com/hupe1980/agentmesh/blob/v0.2.0/examples/a2a_integration/client/main.go)
 loads an agent card and submits a request over gRPC.
 
 ## Try it locally

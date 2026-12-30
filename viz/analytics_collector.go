@@ -24,16 +24,18 @@ func NewAnalyticsCollector(eventStore *EventStore) *AnalyticsCollector {
 // CollectRunAnalytics analyzes a completed run and generates analytics.
 func (ac *AnalyticsCollector) CollectRunAnalytics(runID string) (*RunAnalytics, error) {
 	// Get all events for the run
-	events, err := ac.eventStore.GetEvents(runID, 0)
+	run, err := ac.eventStore.GetRun(runID)
 	if err != nil {
 		return nil, err
 	}
 
+	events := run.Events
 	if len(events) == 0 {
 		return nil, nil
 	}
 
 	analytics := &RunAnalytics{
+		Status: string(run.Status), Truncated: run.Truncated,
 		RunID:         runID,
 		CostByModel:   make(map[string]float64),
 		CostByNode:    make(map[string]float64),
@@ -457,9 +459,6 @@ func (ac *AnalyticsCollector) processEvents(events []ExecutionEvent, analytics *
 		// Track node execution
 		ac.trackNodeExecution(event, nodeStartTimes, nodeExecutions)
 
-		// Track status
-		ac.updateStatus(event, analytics)
-
 		analytics.EventCount++
 	}
 }
@@ -507,17 +506,5 @@ func (ac *AnalyticsCollector) trackNodeExecution(event *ExecutionEvent, nodeStar
 			duration := event.Timestamp.Sub(startTime)
 			nodeExecutions[event.Node] = append(nodeExecutions[event.Node], duration)
 		}
-	}
-}
-
-// updateStatus updates the run status based on events
-func (ac *AnalyticsCollector) updateStatus(event *ExecutionEvent, analytics *RunAnalytics) {
-	switch event.Type {
-	case EventGraphComplete:
-		analytics.Status = string(StatusCompleted)
-	case EventGraphError:
-		analytics.Status = string(StatusFailed)
-	case EventInterrupt:
-		analytics.Status = "canceled"
 	}
 }

@@ -2,9 +2,10 @@
 
 The workflow pauses for a city and resumes with Paris. `WithResumeValue` supplies the
 original pause ID, the waiting node, the state key and the answer. It also approves that
-node. Use separate decisions for other pending siblings.
+node. Declare the input with `graph.WithInputKey(answerKey)`. Any action in the same
+group needs fresh review after the answer changes state.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/human_pause

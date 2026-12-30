@@ -1,15 +1,18 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"iter"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/logging"
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/model"
-	"github.com/hupe1980/agentmesh/prompt"
 	"github.com/hupe1980/agentmesh/retrieval"
 	"github.com/hupe1980/agentmesh/testutil"
 	"github.com/stretchr/testify/assert"
@@ -72,7 +75,7 @@ func TestExtractUserQuery(t *testing.T) {
 
 		_, err := extractUserQuery(messages)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no user query found")
+		require.ErrorIs(t, err, ErrNoQueryMessages)
 	})
 
 	t.Run("extracts from most recent human message", func(t *testing.T) {
@@ -86,40 +89,6 @@ func TestExtractUserQuery(t *testing.T) {
 		query, err := extractUserQuery(messages)
 		require.NoError(t, err)
 		assert.Equal(t, "New question", query)
-	})
-}
-
-func TestExtractDocumentContent(t *testing.T) {
-	t.Run("extracts content from documents", func(t *testing.T) {
-		docs := []retrieval.Document{
-			{PageContent: "First doc content", Metadata: map[string]any{"source": "doc1"}},
-			{PageContent: "Second doc content", Metadata: map[string]any{"source": "doc2"}},
-			{PageContent: "Third doc content", Metadata: map[string]any{"source": "doc3"}},
-		}
-
-		content := extractDocumentContent(docs)
-		require.Len(t, content, 3)
-		assert.Equal(t, "First doc content", content[0])
-		assert.Equal(t, "Second doc content", content[1])
-		assert.Equal(t, "Third doc content", content[2])
-	})
-
-	t.Run("handles empty document list", func(t *testing.T) {
-		docs := []retrieval.Document{}
-
-		content := extractDocumentContent(docs)
-		require.Len(t, content, 0)
-	})
-
-	t.Run("preserves document order", func(t *testing.T) {
-		docs := []retrieval.Document{
-			{PageContent: "Doc A"},
-			{PageContent: "Doc B"},
-			{PageContent: "Doc C"},
-		}
-
-		content := extractDocumentContent(docs)
-		assert.Equal(t, []string{"Doc A", "Doc B", "Doc C"}, content)
 	})
 }
 
@@ -157,33 +126,6 @@ func TestNewRAG_ValidConstruction(t *testing.T) {
 	_ = agent
 }
 
-func TestNewRAG_WithCustomContextPrompt(t *testing.T) {
-	mdl := testutil.NewModelBuilder().Build()
-	retriever := &mockRetriever{
-		docs: []retrieval.Document{{PageContent: "test doc"}},
-	}
-
-	customTemplate := prompt.New("Custom: {{range .Documents}}{{.}}{{end}}")
-
-	agent, err := NewRAG(mdl, retriever, WithContextPrompt(customTemplate))
-
-	require.NoError(t, err)
-	require.NotNil(t, agent)
-}
-
-func TestNewRAG_WithNilContextPrompt(t *testing.T) {
-	mdl := testutil.NewModelBuilder().Build()
-	retriever := &mockRetriever{
-		docs: []retrieval.Document{{PageContent: "test doc"}},
-	}
-
-	// Should use default template when nil passed
-	agent, err := NewRAG(mdl, retriever, WithContextPrompt(nil))
-
-	require.NoError(t, err)
-	require.NotNil(t, agent)
-}
-
 // End-to-end RAG workflow tests
 
 func TestRAGAgent_RetrieveAndGenerate(t *testing.T) {
@@ -197,9 +139,8 @@ func TestRAGAgent_RetrieveAndGenerate(t *testing.T) {
 
 		mdl := &testutil.MockModel{
 			GenerateFunc: func(ctx context.Context, req *model.Request) iter.Seq2[*model.Response, error] {
-				// Verify context was added via Instructions
-				hasContext := contains(req.Instructions, "France") || contains(req.Instructions, "Paris")
-				assert.True(t, hasContext, "Expected context to be included in Instructions")
+				assert.NotContains(t, req.Instructions, "Paris")
+				assert.Contains(t, req.Messages[0].String(), "Paris")
 				return func(yield func(*model.Response, error) bool) {
 					yield(&model.Response{
 						Message: message.NewAIMessageFromText("The capital of France is Paris"),
@@ -244,32 +185,6 @@ func TestRAGAgent_RetrieveAndGenerate(t *testing.T) {
 		assert.Contains(t, err.Error(), "retrieval failed")
 	})
 
-	t.Run("handles empty retrieval results", func(t *testing.T) {
-		retriever := &mockRetriever{
-			docs: []retrieval.Document{}, // No documents found
-		}
-
-		mdl := &testutil.MockModel{
-			GenerateFunc: testutil.WrapSimpleGenerate(func(ctx context.Context, messages []message.Message) (message.Message, error) {
-				// Should generate without context when no docs found
-				return message.NewAIMessageFromText("No documents available"), nil
-			}),
-		}
-
-		agent, err := NewRAG(mdl, retriever)
-		require.NoError(t, err)
-
-		ctx := context.Background()
-		input := []message.Message{
-			message.NewHumanMessageFromText("Question about unknown topic"),
-		}
-
-		result, err := graph.Last(agent.Run(ctx, input))
-
-		require.NoError(t, err)
-		assert.Equal(t, "No documents available", result.String())
-	})
-
 	t.Run("handles generation error", func(t *testing.T) {
 		retriever := &mockRetriever{
 			docs: []retrieval.Document{{PageContent: "test doc"}},
@@ -295,58 +210,6 @@ func TestRAGAgent_RetrieveAndGenerate(t *testing.T) {
 	})
 }
 
-func TestRAGAgent_CustomContextPrompt(t *testing.T) {
-	retriever := &mockRetriever{
-		docs: []retrieval.Document{
-			{PageContent: "Doc 1 content"},
-			{PageContent: "Doc 2 content"},
-		},
-	}
-
-	customTemplate := prompt.New("CUSTOM CONTEXT:\n{{range .Documents}}\n> {{.}}{{end}}")
-
-	mdl := &testutil.MockModel{
-		GenerateFunc: func(ctx context.Context, req *model.Request) iter.Seq2[*model.Response, error] {
-			// Verify custom template was used in Instructions
-			hasCustomFormat := contains(req.Instructions, "CUSTOM CONTEXT:")
-			assert.True(t, hasCustomFormat, "Expected custom template format in Instructions")
-			return func(yield func(*model.Response, error) bool) {
-				yield(&model.Response{
-					Message: message.NewAIMessageFromText("Response using custom context"),
-					Partial: false,
-				}, nil)
-			}
-		},
-	}
-
-	agent, err := NewRAG(mdl, retriever, WithContextPrompt(customTemplate))
-	require.NoError(t, err)
-
-	ctx := context.Background()
-	input := []message.Message{
-		message.NewHumanMessageFromText("Question"),
-	}
-
-	result, err := graph.Last(agent.Run(ctx, input))
-
-	require.NoError(t, err)
-	assert.Equal(t, "Response using custom context", result.String())
-}
-
-// Helper function
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(s) > len(substr) && containsLoop(s, substr))
-}
-
-func containsLoop(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
-}
-
 func TestRAGAgent_QueryRephrasing(t *testing.T) {
 	t.Run("skips rephrasing for standalone query", func(t *testing.T) {
 		retriever := &mockRetriever{
@@ -361,7 +224,7 @@ func TestRAGAgent_QueryRephrasing(t *testing.T) {
 		mdl := &testutil.MockModel{
 			GenerateFunc: func(ctx context.Context, req *model.Request) iter.Seq2[*model.Response, error] {
 				// Check if this is a rephrase call (contains "Standalone question")
-				if contains(req.Messages[0].String(), "Standalone question") {
+				if strings.Contains(req.Messages[0].String(), "Standalone question") {
 					rephraseCalled = true
 				} else {
 					generateCalled = true
@@ -406,7 +269,7 @@ func TestRAGAgent_QueryRephrasing(t *testing.T) {
 		mdl := &testutil.MockModel{
 			GenerateFunc: func(ctx context.Context, req *model.Request) iter.Seq2[*model.Response, error] {
 				// Check if this is a rephrase call
-				if contains(req.Messages[0].String(), "Standalone question") {
+				if strings.Contains(req.Messages[0].String(), "Standalone question") {
 					rephraseCalled = true
 					return func(yield func(*model.Response, error) bool) {
 						// Return rephrased query
@@ -446,54 +309,6 @@ func TestRAGAgent_QueryRephrasing(t *testing.T) {
 		assert.Equal(t, "Acme pricing is $99/month", result.String())
 	})
 
-	t.Run("falls back to original query on rephrase error", func(t *testing.T) {
-		retriever := &mockRetriever{
-			docs: []retrieval.Document{
-				{PageContent: "Some doc"},
-			},
-		}
-
-		rephraseAttempted := false
-		generateCalled := false
-
-		mdl := &testutil.MockModel{
-			GenerateFunc: func(ctx context.Context, req *model.Request) iter.Seq2[*model.Response, error] {
-				if contains(req.Messages[0].String(), "Standalone question") {
-					rephraseAttempted = true
-					// Return error for rephrase
-					return func(yield func(*model.Response, error) bool) {
-						yield(nil, errors.New("rephrase failed"))
-					}
-				}
-				generateCalled = true
-				return func(yield func(*model.Response, error) bool) {
-					yield(&model.Response{
-						Message: message.NewAIMessageFromText("Response"),
-						Partial: false,
-					}, nil)
-				}
-			},
-		}
-
-		// Rephrasing is enabled by default
-		agent, err := NewRAG(mdl, retriever)
-		require.NoError(t, err)
-
-		ctx := context.Background()
-		input := []message.Message{
-			message.NewHumanMessageFromText("First question"),
-			message.NewAIMessageFromText("First answer"),
-			message.NewHumanMessageFromText("Follow-up question"),
-		}
-
-		result, err := graph.Last(agent.Run(ctx, input))
-		require.NoError(t, err)
-
-		assert.True(t, rephraseAttempted, "Rephrase should be attempted")
-		assert.True(t, generateCalled, "Generate should be called even after rephrase error")
-		assert.Equal(t, "Response", result.String())
-	})
-
 	t.Run("skips rephrasing when WithSkipRephrasing is set", func(t *testing.T) {
 		retriever := &mockRetriever{
 			docs: []retrieval.Document{
@@ -507,7 +322,7 @@ func TestRAGAgent_QueryRephrasing(t *testing.T) {
 		mdl := &testutil.MockModel{
 			GenerateFunc: func(ctx context.Context, req *model.Request) iter.Seq2[*model.Response, error] {
 				// Check if this is a rephrase call
-				if contains(req.Messages[0].String(), "Standalone question") {
+				if strings.Contains(req.Messages[0].String(), "Standalone question") {
 					rephraseCalled = true
 				}
 				generateCalled = true
@@ -538,4 +353,158 @@ func TestRAGAgent_QueryRephrasing(t *testing.T) {
 		assert.False(t, rephraseCalled, "Rephrase should be skipped when WithSkipRephrasing is set")
 		assert.True(t, generateCalled, "Generate should be called")
 	})
+}
+
+func TestRAGMissingEvidence(t *testing.T) {
+	denied := errors.New("retrieval denied")
+	for _, tc := range []struct {
+		label    string
+		mode     GroundingMode
+		source   string
+		failure  error
+		wantCall bool
+	}{
+		{"empty", GroundingStrict, "", nil, false},
+		{"blank", GroundingStrict, " \n\t", nil, false},
+		{"oversized", GroundingStrict, strings.Repeat("x", 16<<10), nil, false},
+		{"citation", GroundingCitation, "", nil, false},
+		{"guided", GroundingGuided, "", nil, true},
+		{"none", GroundingNone, "", nil, true},
+		{"denied", GroundingGuided, "cross-session", denied, false},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			rec := testutil.NewConversationRecorder()
+			mdl := testutil.NewModelBuilder().WithRecorder(rec).WithResponse("answer").Build()
+			r := &mockRetriever{err: tc.failure}
+			if tc.source != "" {
+				r.docs = []retrieval.Document{{PageContent: tc.source}}
+			}
+			g, err := NewRAG(mdl, r, WithGroundingMode(tc.mode))
+			require.NoError(t, err)
+			out, err := graph.Collect(g.Run(t.Context(), []message.Message{message.NewHumanMessageFromText("question")}))
+			if tc.wantCall {
+				require.NoError(t, err)
+				require.Len(t, out, 1)
+				require.Equal(t, 1, rec.RequestCount())
+				require.Len(t, rec.LastRequest().Messages, 1)
+				return
+			}
+			require.Zero(t, rec.RequestCount())
+			require.Empty(t, out)
+			if tc.failure != nil {
+				require.ErrorIs(t, err, denied)
+			} else {
+				require.ErrorIs(t, err, ErrNoEvidence)
+			}
+		})
+	}
+}
+
+func TestRAGRewritePolicy(t *testing.T) {
+	for _, outcome := range []string{"success", "failure", "cancel", "empty", "partial"} {
+		t.Run(outcome, func(t *testing.T) {
+			var logs bytes.Buffer
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			ctx = logging.WithLogger(ctx, logging.NewSlogLoggerWithWriter(logging.LogLevelDebug, logging.LogFormatJSON, false, &logs))
+			deadline, _ := ctx.Deadline()
+			failed := errors.New("rewrite failed for query-marker")
+			var phases []string
+			mw := model.MiddlewareFunc(func(next model.Executor) model.Executor {
+				return model.WrapFunc(func(ctx context.Context, r *model.Request) iter.Seq2[*model.Response, error] {
+					got, ok := ctx.Deadline()
+					assert.True(t, ok)
+					assert.Equal(t, deadline, got)
+					if strings.Contains(r.Messages[0].String(), "Standalone question") {
+						phases = append(phases, "rewrite")
+					} else {
+						phases = append(phases, "answer")
+					}
+					return next.Generate(ctx, r)
+				})
+			})
+			mdl := testutil.NewModelBuilder().WithGenerator(func(ctx context.Context, req *model.Request) iter.Seq2[*model.Response, error] {
+				return func(yield func(*model.Response, error) bool) {
+					if !strings.Contains(req.Messages[0].String(), "Standalone question") {
+						yield(&model.Response{Message: message.NewAIMessageFromText("answer")}, nil)
+						return
+					}
+					switch outcome {
+					case "cancel":
+						cancel()
+						yield(nil, ctx.Err())
+					case "failure":
+						yield(nil, failed)
+					case "partial":
+						yield(&model.Response{Message: message.NewAIMessageFromText("prefix"), Partial: true}, nil)
+					case "empty":
+						yield(&model.Response{Message: message.NewAIMessageFromText(" ")}, nil)
+					default:
+						yield(&model.Response{Message: message.NewAIMessageFromText("rewrite-marker")}, nil)
+					}
+				}
+			}).Build()
+			retriever := retrieval.RetrieverFunc(func(ctx context.Context, query string) ([]retrieval.Document, error) {
+				phases = append(phases, "retrieve")
+				assert.Equal(t, "rewrite-marker", query)
+				return []retrieval.Document{{PageContent: "source-marker"}}, nil
+			})
+			g, err := NewRAG(mdl, retriever, WithModelMiddleware(mw))
+			require.NoError(t, err)
+			msgs := []message.Message{message.NewHumanMessageFromText("prior"), message.NewAIMessageFromText("response"), message.NewHumanMessageFromText("query-marker")}
+			out, err := graph.Collect(g.Run(ctx, msgs))
+			if outcome == "success" {
+				require.NoError(t, err)
+				require.Len(t, out, 1)
+				require.Equal(t, []string{"rewrite", "retrieve", "answer"}, phases)
+			} else {
+				require.Error(t, err)
+				require.Empty(t, out)
+				require.Equal(t, []string{"rewrite"}, phases)
+				if outcome == "cancel" {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+				if outcome == "failure" {
+					require.ErrorIs(t, err, failed)
+				}
+			}
+			for _, token := range []string{"query-marker", "rewrite-marker", "source-marker"} {
+				require.NotContains(t, logs.String(), token)
+			}
+		})
+	}
+}
+
+func TestRAGEvidenceLimits(t *testing.T) {
+	mdl := testutil.NewModelBuilder().Build()
+	for _, opt := range []RAGOption{WithEvidenceLimits(0, 20), WithEvidenceLimits(3, -1), WithGroundingMode(99), WithCitationStyle(-1)} {
+		_, err := NewRAG(mdl, &mockRetriever{}, opt)
+		require.Error(t, err)
+	}
+	docs := []retrieval.Document{
+		{PageContent: " \t"},
+		{PageContent: strings.Repeat("x", 100)},
+		{PageContent: "東京"},
+		{PageContent: "\xff"},
+		{PageContent: "a\n[2] b"},
+		{PageContent: "é"},
+		{PageContent: "last"},
+	}
+	want := evidenceHeader + "[1] \"東京\"\n[2] \"é\"\n" + evidenceFooter
+	rec := testutil.NewConversationRecorder()
+	mdl = testutil.NewModelBuilder().WithResponse("result [2]").WithRecorder(rec).Build()
+	g, err := NewRAG(mdl, &mockRetriever{docs: docs}, WithGroundingMode(GroundingCitation), WithEvidenceLimits(4, len(want)))
+	require.NoError(t, err)
+	_, err = graph.Last(g.Run(t.Context(), []message.Message{message.NewHumanMessageFromText("question")}))
+	require.NoError(t, err)
+	require.Equal(t, want, rec.LastRequest().Messages[0].String())
+	require.Equal(t, "question", rec.LastRequest().Messages[1].String())
+	config := defaultRAGOptions()
+	sources := make([]retrieval.Document, 9)
+	for i := range sources {
+		sources[i].PageContent = "doc"
+	}
+	selected, err := config.selectPassages(t.Context(), sources)
+	require.NoError(t, err)
+	require.Len(t, selected, 8)
 }

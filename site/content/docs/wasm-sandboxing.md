@@ -27,7 +27,7 @@ a byte limit. Timeouts apply to execution. Compilation is a separate host cost.
 
 Export linear memory and the functions `allocate(size)`, `execute(ptr, length)`,
 `get_result_ptr()` and `get_result_len()`. Input and returned data are UTF-8 JSON.
-[The calculator](https://github.com/hupe1980/agentmesh/blob/v0.1.0/examples/wasm_tool/src/lib.rs) demonstrates this interface.
+[The calculator](https://github.com/hupe1980/agentmesh/blob/v0.2.0/examples/wasm_tool/src/lib.rs) demonstrates this interface.
 
 ## Know the boundary
 

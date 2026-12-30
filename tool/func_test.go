@@ -35,25 +35,31 @@ func TestNewFuncTool_Basic(t *testing.T) {
 }
 
 func TestNewFuncTool_EmptyName(t *testing.T) {
-	// Current implementation doesn't validate empty name
 	tool, err := NewFuncTool("", "description", weatherFunc)
-
-	// It should ideally return an error, but currently doesn't
-	// So we just verify it doesn't crash
-	if err == nil {
-		assert.NotNil(t, tool)
-	}
+	require.Error(t, err)
+	assert.Nil(t, tool)
 }
 
 func TestNewFuncTool_NilFunc(t *testing.T) {
-	// Current implementation doesn't validate nil function
 	tool, err := NewFuncTool[weatherArgs, any]("test", "description", nil)
+	require.Error(t, err)
+	assert.Nil(t, tool)
+}
 
-	// It should ideally return an error, but currently doesn't
-	// So we just verify it doesn't crash
-	if err == nil {
-		assert.NotNil(t, tool)
-	}
+func TestFuncToolRevalidatesChangedSchema(t *testing.T) {
+	parameters := map[string]any{"type": "object"}
+	weather := NewFuncToolFromMap("weather", "description", parameters, weatherFunc)
+	exec := NewSequentialExecutor(map[string]Tool{"weather": weather})
+	const args = `{"location":"Berlin"}`
+	calls := []Call{{ID: "a", Name: "weather", Arguments: args}}
+	_, err := exec.Execute(t.Context(), calls)
+	require.NoError(t, err)
+	parameters["required"] = []string{"unit"}
+	results, err := exec.Execute(t.Context(), calls)
+	require.Error(t, err)
+	require.Empty(t, results)
+	_, err = weather.Call(t.Context(), args)
+	require.ErrorContains(t, err, "unit")
 }
 
 func TestFuncTool_Definition(t *testing.T) {

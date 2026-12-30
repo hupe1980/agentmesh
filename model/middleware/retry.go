@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"time"
@@ -64,57 +65,37 @@ func NewRetryMiddleware(opts ...RetryOption) *RetryMiddleware {
 	return m
 }
 
-// Wrap wraps the model executor with retry logic.
+// Wrap retries generation failures before the first visible preview. Schema
+// rejections have a separate allowance and cancellation is always terminal.
 func (m *RetryMiddleware) Wrap(next model.Executor) model.Executor {
 	return model.WrapFunc(func(ctx context.Context, req *model.Request) iter.Seq2[*model.Response, error] {
 		return func(yield func(*model.Response, error) bool) {
-			var lastErr error
-			backoff := m.initialBackoff
-
-			for attempt := 0; attempt <= m.maxRetries; attempt++ {
-				if err := ctx.Err(); err != nil {
-					yield(nil, fmt.Errorf("retry cancelled: %w", err))
+			backoff := min(m.initialBackoff, m.maxBackoff)
+			for retries := 0; ; retries++ {
+				a := runAttempt(ctx, next, req, yield)
+				if a.err == nil {
+					if a.final != nil {
+						yield(a.final, nil)
+					}
 					return
 				}
-				if attempt > 0 {
-					select {
-					case <-ctx.Done():
-						yield(nil, fmt.Errorf("retry cancelled: %w", ctx.Err()))
-						return
-					case <-time.After(backoff):
-						// Calculate next backoff
-						backoff = time.Duration(float64(backoff) * m.multiplier)
-						if backoff > m.maxBackoff {
-							backoff = m.maxBackoff
-						}
-					}
+				var validation *SchemaValidationError
+				if a.visible || errors.As(a.err, &validation) || errors.Is(a.err, context.Canceled) || errors.Is(a.err, context.DeadlineExceeded) {
+					yield(nil, a.err)
+					return
 				}
-
-				// Try to execute
-				success := false
-				lastErr = model.ErrNoResponse
-				for resp, err := range next.Generate(ctx, req) {
-					if err != nil {
-						if success {
-							yield(nil, err)
-							return
-						}
-						lastErr = err
-						break // Try next attempt
-					}
-					success = true
-					if !yield(resp, nil) {
-						return
-					}
+				if retries >= m.maxRetries {
+					yield(nil, fmt.Errorf("max retries exceeded (%d): %w", m.maxRetries, a.err))
+					return
 				}
-
-				if success {
-					return // Success, no retry needed
+				select {
+				case <-ctx.Done():
+					yield(nil, fmt.Errorf("retry cancelled: %w", ctx.Err()))
+					return
+				case <-time.After(backoff):
+					backoff = time.Duration(min(float64(m.maxBackoff), float64(backoff)*m.multiplier))
 				}
 			}
-
-			// All retries exhausted
-			yield(nil, fmt.Errorf("max retries exceeded (%d): %w", m.maxRetries, lastErr))
 		}
 	})
 }

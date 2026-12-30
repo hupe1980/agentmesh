@@ -2,7 +2,6 @@ package tool
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 
@@ -61,6 +60,7 @@ func WithInstruction(instruction string) func(*SetModelResponseToolOptions) {
 // This is the "tool trick" - converting a schema into a tool that the model must
 // call to provide its final response.
 type SetModelResponseTool struct {
+	schemaCache
 	name         string
 	description  string
 	instruction  string
@@ -156,7 +156,7 @@ func (t *SetModelResponseTool) Description() string {
 // Definition returns the tool definition including name, description, and parameters.
 func (t *SetModelResponseTool) Definition() *Definition {
 	return &Definition{
-		Type: "function",
+		Type: functionType,
 		Function: FunctionDefinition{
 			Name:        t.name,
 			Description: t.description,
@@ -165,31 +165,23 @@ func (t *SetModelResponseTool) Definition() *Definition {
 	}
 }
 
-// Parameters returns the tool's parameter schema.
-// Extracts properties and required fields from the output schema.
+// Parameters returns the same schema validated by Call.
 func (t *SetModelResponseTool) Parameters() map[string]any {
-	return map[string]any{
-		"type":       "object",
-		"properties": t.outputSchema["properties"],
-		"required":   t.outputSchema["required"],
-	}
+	return t.outputSchema
 }
 
-// Call validates the provided arguments against the schema and returns them.
-// The arguments are expected to be a JSON string matching the output schema.
+// Call validates the final answer and preserves its original JSON.
 func (t *SetModelResponseTool) Call(ctx context.Context, args string) (any, error) {
-	// Parse JSON first
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(args), &parsed); err != nil {
-		return nil, fmt.Errorf("tool/set_model_response: invalid JSON: %w", err)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
-	// Validate parsed data against schema (avoids double parsing)
-	result := jsonschema.Validate(t.outputSchema, parsed)
-	if !result.Valid {
-		return nil, fmt.Errorf("tool/set_model_response: invalid model response: %v", result.Errors)
+	s, err := compileSchema(t, t.outputSchema)
+	if err != nil {
+		return nil, fmt.Errorf("tool/set_model_response: invalid schema: %w", err)
 	}
-
+	if err := validateArguments(s, args); err != nil {
+		return nil, fmt.Errorf("tool/set_model_response: invalid model response: %w", err)
+	}
 	return args, nil
 }
 

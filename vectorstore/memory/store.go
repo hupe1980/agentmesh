@@ -5,11 +5,11 @@
 package memory
 
 import (
+	"cmp"
 	"context"
-	"maps"
+	"github.com/hupe1980/agentmesh/internal/snapshot"
 	"reflect"
 	"slices"
-	"sort"
 	"sync"
 	"time"
 
@@ -61,6 +61,9 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	ns := opts.Namespace
 	if s.docs[ns] == nil {
@@ -100,53 +103,64 @@ func (s *Store) Search(ctx context.Context, queryEmbedding embedding.Vector, opt
 
 	opts.Normalize()
 
-	docs, err := s.selectDocuments(ctx, opts.Namespace, opts.Filter)
-	if err != nil || len(docs) == 0 {
+	if err := opts.Filter.Validate(); err != nil {
 		return nil, err
 	}
-	candidates := docs[:0]
+	hits, err := s.topK(ctx, queryEmbedding, opts)
+	if err != nil {
+		return nil, err
+	}
+	for i, doc := range hits {
+		hits[i] = cloneDocument(doc, opts.IncludeEmbeddings)
+	}
+	return hits, ctx.Err()
+}
+
+func rank(a, b vectorstore.Document) int {
+	if a.Score == b.Score {
+		return cmp.Compare(a.ID, b.ID)
+	}
+	return cmp.Compare(b.Score, a.Score)
+}
+
+// Keep K leaders and batch up to K challengers before sorting again.
+// Stored documents are immutable, so the winners can be copied after unlock.
+func (s *Store) topK(ctx context.Context, query embedding.Vector, opts vectorstore.SearchOptions) ([]vectorstore.Document, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	docs := s.docs[opts.Namespace]
+	k := min(opts.K, len(docs))
+	if k == 0 {
+		return nil, ctx.Err()
+	}
+	hits := make([]vectorstore.Document, 0, min(k*2, len(docs)))
+	bounded := false
 	for _, doc := range docs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		doc.Score = float64(embedding.Similarity(queryEmbedding, doc.Embedding, s.metric))
-		if doc.Score >= opts.MinScore {
-			candidates = append(candidates, doc)
+		if len(opts.Filter) > 0 && !matchesFilter(doc.Metadata, opts.Filter) {
+			continue
+		}
+		doc.Score = float64(embedding.Similarity(query, doc.Embedding, s.metric))
+		if !(doc.Score >= opts.MinScore) || (bounded && rank(doc, hits[k-1]) >= 0) {
+			continue
+		}
+		hits = append(hits, doc)
+		if len(hits) == 2*k {
+			slices.SortFunc(hits, rank)
+			hits = hits[:k]
+			bounded = true
 		}
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		a, b := candidates[i], candidates[j]
-		if a.Score == b.Score {
-			return a.ID < b.ID
-		}
-		return a.Score > b.Score
-	})
-	results := make([]vectorstore.Document, min(opts.K, len(candidates)))
-	for i := range results {
-		results[i] = cloneDocument(candidates[i], opts.IncludeEmbeddings)
-	}
-	return results, nil
-}
-
-// Documents in the store are immutable. Copy the headers under lock, then
-// score and sort without blocking writers.
-func (s *Store) selectDocuments(ctx context.Context, namespace string, filter vectorstore.Filter) ([]vectorstore.Document, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	docs := make([]vectorstore.Document, 0, len(s.docs[namespace]))
-	for _, doc := range s.docs[namespace] {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if filter == nil || matchesFilter(doc.Metadata, filter) {
-			docs = append(docs, doc)
-		}
-	}
-	return docs, ctx.Err()
+	slices.SortFunc(hits, rank)
+	n := min(k, len(hits))
+	clear(hits[n:cap(hits)])
+	return hits[:n:n], ctx.Err()
 }
 
 func cloneDocument(doc vectorstore.Document, embeddings bool) vectorstore.Document {
-	doc.Metadata = maps.Clone(doc.Metadata)
+	doc.Metadata = snapshot.Copy(doc.Metadata, nil)
 	if embeddings {
 		doc.Embedding = slices.Clone(doc.Embedding)
 	} else {
@@ -157,8 +171,16 @@ func cloneDocument(doc vectorstore.Document, embeddings bool) vectorstore.Docume
 
 // ScanNamespace lists all records in a namespace without their embeddings.
 func (s *Store) ScanNamespace(ctx context.Context, namespace string) ([]vectorstore.Document, error) {
-	docs, err := s.selectDocuments(ctx, namespace, nil)
-	if err != nil {
+	s.mu.RLock()
+	docs := make([]vectorstore.Document, 0, len(s.docs[namespace]))
+	for _, doc := range s.docs[namespace] {
+		if ctx.Err() != nil {
+			break
+		}
+		docs = append(docs, doc)
+	}
+	s.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	for i, doc := range docs {
@@ -186,6 +208,9 @@ func (s *Store) Delete(ctx context.Context, ids []string, namespace string) erro
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	nsDocs := s.docs[namespace]
 	if nsDocs == nil {

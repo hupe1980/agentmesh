@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "Start a Go workflow, connect a model and add checkpoints. Choose a guide by the task you want to complete."
+description = "Build a Go agent from a working example. Connect a model, validate tool calls, add retrieval and resume a workflow after approval."
 sort_by = "weight"
 template = "section.html"
 +++
@@ -10,7 +10,7 @@ template = "section.html"
 Use Go 1.26.10 or later. The first run downloads Go modules. The example runs locally without an API key.
 
 ```sh
-go run github.com/hupe1980/agentmesh/examples/quickstart@v0.1.0
+go run github.com/hupe1980/agentmesh/examples/quickstart@v0.2.0
 ```
 
 ```text
@@ -18,21 +18,23 @@ go run github.com/hupe1980/agentmesh/examples/quickstart@v0.1.0
 Ship 42 items.
 ```
 
-The first line comes from a real Go function. The second comes from a scripted model.
-Change the number of boxes in the tool arguments and only the first line changes.
-This makes it easy to check whether the tool actually ran. No API key is required.
+The tool calculates the count. The scripted model supplies the final sentence.
 
-[Read the complete program](@/docs/getting-started.md) or open the [compiled example](https://github.com/hupe1980/agentmesh/tree/v0.1.0/examples/quickstart/).
+[Read the complete program](@/docs/getting-started.md) or open the [compiled example](https://github.com/hupe1980/agentmesh/tree/v0.2.0/examples/quickstart/).
 
 ## Pick the next step
 
-Run these commands from a checkout of the repository.
+Run these commands from the root of the [v0.2.0 source tree](https://github.com/hupe1980/agentmesh/tree/v0.2.0/).
 
 | I want to | Read | Try |
 | --- | --- | --- |
 | Call an existing Go function | [Typed tools](@/docs/tools.md) | `go run ./examples/quickstart` |
 | Control each branch | [Builder API](@/docs/builder-api.md) | `go run ./examples/parallel_tasks` |
 | Check a request before it runs | [Checkpointing](@/docs/checkpointing.md) | `go run ./examples/human_approval` |
+| Review a model’s tool calls | [Batch approval](@/docs/checkpointing.md#review-agent-tools) | `go run ./examples/reviewed_tools` |
+| Remember a conversation | [Session history](@/docs/memory.md) | `go run ./examples/conversational_agent` |
+| Reuse a model answer | [Scoped caching](@/docs/middleware.md) | `go run ./examples/middleware` |
+| Search a local index | [Vector stores](@/docs/vectorstore.md) | `go run ./examples/vecgo` |
 | Take a value from a reviewer | [Resume with input](@/docs/checkpointing.md) | `go run ./examples/human_pause` |
 | Test a failed run | [Testing](@/docs/testing.md) | `go test ./graph -run TestPauseSaveFailure` |
 

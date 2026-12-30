@@ -4,7 +4,7 @@ Compare a static configuration value, a counter and a time value with a cache li
 Only descriptors belong in a checkpoint. Supply required resources again after restart
 and keep their values out of state updates, messages and logs.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/managed_values

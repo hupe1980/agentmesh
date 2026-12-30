@@ -9,7 +9,7 @@ import (
 
 // Document represents a storable/retrievable item with vector and metadata.
 type Document struct {
-	// ID is the unique identifier. If empty on Add, one will be generated.
+	// ID is unique within one namespace. If empty on Add, one will be generated.
 	ID string
 
 	// Content is the original text content.
@@ -18,7 +18,7 @@ type Document struct {
 	// Embedding is the vector representation.
 	Embedding embedding.Vector
 
-	// Metadata contains arbitrary key-value pairs for filtering.
+	// Metadata holds application fields. Supported values depend on the adapter.
 	Metadata Metadata
 
 	// Score is the similarity score (populated on search results).
@@ -65,8 +65,8 @@ func (o *SearchOptions) Normalize() {
 	}
 }
 
-// Filter represents a metadata filter for search queries.
-// Simple map-based approach - backends translate as needed.
+// Filter combines scalar equality and membership predicates with AND.
+// A nil or empty filter matches every document in the selected namespace.
 type Filter map[string]any
 
 // Eq creates an equality filter for a field.
@@ -75,11 +75,16 @@ func Eq(field string, value any) Filter { return Filter{field: value} }
 // In creates a filter matching any of the provided values.
 func In(field string, values ...any) Filter { return Filter{field: values} }
 
-// And combines multiple filters (merged map).
+// And combines predicates on distinct fields. Overlapping fields are rejected
+// by Filter.Validate so a later filter cannot silently replace an earlier one.
 func And(filters ...Filter) Filter {
 	result := make(Filter)
 	for _, f := range filters {
 		for k, v := range f {
+			if _, exists := result[k]; exists {
+				result[k] = nil
+				continue
+			}
 			result[k] = v
 		}
 	}
@@ -126,25 +131,9 @@ type HybridSearchOptions struct {
 
 	// Alpha controls the balance between keyword and vector search.
 	// 0.0 = pure keyword (BM25/sparse), 1.0 = pure vector (dense).
-	// Default: 0.5 (equal weighting)
+	// The zero value requests keyword search. Fusion is provider-specific.
 	Alpha float64
-
-	// FusionAlgorithm specifies how to combine results.
-	// Default: RRF (Reciprocal Rank Fusion)
-	FusionAlgorithm FusionAlgorithm
 }
-
-// FusionAlgorithm specifies how to combine keyword and vector search results.
-type FusionAlgorithm string
-
-const (
-	// FusionRRF uses Reciprocal Rank Fusion to combine results.
-	// Score = sum(1 / (k + rank)) for each result list.
-	FusionRRF FusionAlgorithm = "rrf"
-
-	// FusionRelativeScore normalizes and combines scores from both searches.
-	FusionRelativeScore FusionAlgorithm = "relativeScore"
-)
 
 // Normalize ensures hybrid options have sensible defaults.
 func (o *HybridSearchOptions) Normalize() {
@@ -154,9 +143,6 @@ func (o *HybridSearchOptions) Normalize() {
 	}
 	if o.Alpha > 1 {
 		o.Alpha = 1
-	}
-	if o.FusionAlgorithm == "" {
-		o.FusionAlgorithm = FusionRRF
 	}
 }
 

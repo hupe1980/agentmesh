@@ -4,7 +4,7 @@ The same compiled graph handles different inputs. Compare the action lists to se
 branches ran. Keep the possible destinations in the node declaration aligned with every
 route its function can return.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/conditional_flow

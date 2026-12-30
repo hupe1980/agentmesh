@@ -42,4 +42,4 @@ registered key. In untyped message data, restored numbers use `json.Number`.
 Call `Int64()` for an integer ID and handle the conversion error. Unknown
 keys and incompatible values fail restoration.
 Use `WithManagedValues` for runtime resources. Recreate required resources when
-resuming, as shown in [managed_values](https://github.com/hupe1980/agentmesh/tree/v0.1.0/examples/managed_values/).
+resuming, as shown in [managed_values](https://github.com/hupe1980/agentmesh/tree/v0.2.0/examples/managed_values/).

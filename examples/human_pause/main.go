@@ -59,10 +59,10 @@ func main() {
 	g.Start("ask")
 
 	// Interrupt before wait_for_answer to pause for human input
-	g.InterruptBefore("wait_for_answer")
+	g.InterruptBefore("wait_for_answer", graph.WithInputKey(answerKey))
 
 	// Configure checkpointer
-	g.WithCheckpointer(checkpointer, runID)
+	g.WithWorkflow("human-pause", 1).WithCheckpointer(checkpointer, runID)
 
 	compiled, err := g.Build()
 	if err != nil {
@@ -96,5 +96,5 @@ func main() {
 	fmt.Println("    1. InterruptBefore(node) - pause before a node")
 	fmt.Println("    2. Checkpoint saved automatically")
 	fmt.Println("    3. Resume(ctx, runID, opts...) - resume with options")
-	fmt.Println("    4. WithResumeValue(pauseID, node, key, value) - inject input & auto-approve")
+	fmt.Println("    4. WithResumeValue(pauseID, node, key, value) - answer the declared input")
 }

@@ -15,13 +15,13 @@
     </details>
   </nav>
   <article>
-    <div class="crumb"><a href="{{ docs_url }}">Docs</a><span>/</span>{% if page %}{{ page.extra.group }}{% else %}Overview{% endif %}</div>
+    <div class="crumb"><a href="{{ docs_url }}">Docs</a><span>/</span>{% if page %}{{ page.extra.group }}{% else %}Overview{% endif %}<span>/</span><a href="{{ repo }}/releases/tag/{{ config.extra.version }}">{{ config.extra.version }}</a></div>
     <h1>{{ doc.title }}</h1>
     <p class="lede">{{ doc.description }}</p>
     {% if not page %}<a class="btn primary" href="{{ start }}">First tool call →</a>{% endif %}
     <div class="prose">{{ doc.content | safe }}</div>
     <div class="article-links">
-      {% if page %}<a href="{{ repo }}/tree/main/examples/{{ page.extra.example }}/">Example source ↗</a>{% endif %}
+      {% if page %}<a href="{{ repo }}/tree/{{ config.extra.version }}/examples/{{ page.extra.example }}/">Example source ↗</a>{% endif %}
       <a href="{{ repo }}/edit/main/site/content/{{ doc.relative_path }}">Edit this page ↗</a>
     </div>
     {% if page %}<nav class="turn" aria-label="Adjacent guides">

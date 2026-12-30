@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"maps"
 
 	"github.com/hupe1980/agentmesh/graph"
 	"github.com/hupe1980/agentmesh/tool"
@@ -33,6 +34,7 @@ func NewToolset(sessionFactory SessionFactory, optFns ...func(*ToolsetOptions)) 
 	for _, fn := range optFns {
 		fn(&opts)
 	}
+	opts.Headers = maps.Clone(opts.Headers)
 
 	return &toolset{
 		sessionManager: NewSessionManager(sessionFactory),
@@ -60,6 +62,7 @@ func (t *toolset) ListTools(ctx context.Context, _ graph.ReadOnlyScope) ([]tool.
 
 		t, err := NewTool(mcpTool, t.sessionManager, func(opts *ToolOptions) {
 			opts.NamePrefix = t.opts.NamePrefix
+			opts.Headers = t.opts.Headers
 		})
 		if err != nil {
 			return nil, err

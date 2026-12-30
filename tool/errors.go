@@ -3,6 +3,13 @@ package tool
 import "errors"
 
 var (
+	// ErrSkipped means the executor did not invoke this tool.
+	ErrSkipped = errors.New("tool: call skipped")
+
+	// ErrOutcomeUnknown marks an interrupted invocation. Check the downstream
+	// receipt before retrying an operation that might have taken effect.
+	ErrOutcomeUnknown = errors.New("tool: outcome unknown")
+
 	// ErrNilOutputSchema is returned when an output schema is nil.
 	ErrNilOutputSchema = errors.New("tool/set_model_response: nil output schema")
 

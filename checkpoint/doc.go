@@ -1,7 +1,8 @@
 // Package checkpoint stores graph snapshots and pending decisions.
 //
 // A [Checkpoint] records state, pending writes, the next nodes and the phase
-// of a pause. The graph uses its registered keys to decode typed state.
+// of a pause. Set a [Workflow] name and revision on the graph before saving.
+// The graph checks that identity before restoring typed state.
 // Recreate required managed resources on resume. A run must have one writer
 // and a unique ID. [ValidateRunID] checks the portable key format.
 // [Checkpointer.ListPendingApprovals] returns current groups in request order.

@@ -195,6 +195,7 @@ func TestExecutor_MultipleResponses(t *testing.T) {
 				for i := 0; i < 10; i++ {
 					if !yield(&model.Response{
 						Message: message.NewAIMessageFromText("chunk"),
+						Partial: i < 9,
 						Usage: &model.UsageInfo{
 							TotalTokens: i + 1,
 						},
@@ -252,6 +253,7 @@ func TestExecutor_StopIteration(t *testing.T) {
 				for _, chunk := range chunks {
 					if !yield(&model.Response{
 						Message: message.NewAIMessageFromText(chunk),
+						Partial: true,
 					}, nil) {
 						return // Consumer stopped iteration
 					}
@@ -276,4 +278,52 @@ func TestExecutor_StopIteration(t *testing.T) {
 	}
 
 	assert.Equal(t, 3, count)
+}
+
+func TestExecutorInterrupted(t *testing.T) {
+	for _, trial := range []string{"nil", "missing", "partial", "cancel", "stop"} {
+		t.Run(trial, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if trial == "cancel" {
+				cancel()
+			}
+			attempts := 0
+			mdl := &executorMockModel{generateFunc: func(ctx context.Context, req *model.Request) iter.Seq2[*model.Response, error] {
+				attempts++
+				return func(yield func(*model.Response, error) bool) {
+					switch trial {
+					case "nil":
+						yield(nil, nil)
+					case "missing":
+						yield(&model.Response{}, nil)
+					case "partial", "stop":
+						if !yield(&model.Response{Partial: true, Message: message.NewAIMessageFromText("preview")}, nil) {
+							require.ErrorIs(t, ctx.Err(), context.Canceled)
+						}
+					}
+				}
+			}}
+			var errs []error
+			for _, err := range model.NewExecutor(mdl).Generate(ctx, &model.Request{}) {
+				if err != nil {
+					errs = append(errs, err)
+				}
+				if trial == "stop" {
+					break
+				}
+			}
+			switch trial {
+			case "cancel":
+				require.Zero(t, attempts)
+				require.Len(t, errs, 1)
+				require.ErrorIs(t, errs[0], context.Canceled)
+			case "stop":
+				require.Empty(t, errs)
+			default:
+				require.Len(t, errs, 1)
+				require.ErrorIs(t, errs[0], model.ErrNoResponse)
+			}
+		})
+	}
 }

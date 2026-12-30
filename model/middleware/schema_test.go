@@ -396,48 +396,9 @@ func TestSchemaValidationMiddleware_Streaming(t *testing.T) {
 		require.ErrorAs(t, errs[0], &schemaErr)
 
 		// Should have received 2 partial responses before error (3 chunks = 2 partial + 1 final that failed)
-		assert.GreaterOrEqual(t, len(responses), 2)
+		require.Len(t, responses, 2)
 	})
 
-	t.Run("streaming mode - retry with partial responses", func(t *testing.T) {
-		// First attempt: invalid streaming response
-		// Second attempt: valid streaming response
-		mdl := testutil.NewModelBuilder().
-			WithStreamingResponses(
-				[]string{`{"in`, `valid": `, `1}`},   // First attempt (invalid)
-				[]string{`{"na`, `me": "`, `John"}`}, // Second attempt (valid)
-			).
-			Build()
-
-		executor := model.NewExecutor(mdl)
-		wrapped := NewSchemaValidationMiddleware().Wrap(executor)
-
-		outputSchema, err := schema.NewOutputSchema("person", map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"name": map[string]any{"type": "string"},
-			},
-			"required": []any{"name"},
-		}, schema.WithValidationPolicy(schema.ValidationWithRetry(1)))
-		require.NoError(t, err)
-
-		req := &model.Request{
-			Messages: []message.Message{
-				message.NewHumanMessageFromText("Generate person"),
-			},
-			OutputSchema: &outputSchema,
-			Stream:       true,
-		}
-
-		responses, errs := collect(context.Background(), wrapped, req)
-		require.Empty(t, errs)
-
-		// Should get partial responses from second (successful) attempt only
-		// First attempt's partials are consumed but not yielded
-		assert.GreaterOrEqual(t, len(responses), 3)
-		assert.False(t, responses[len(responses)-1].Partial)
-		assert.Contains(t, responses[len(responses)-1].Message.String(), "John")
-	})
 }
 
 func TestSchemaValidationMiddleware_PartialResponse(t *testing.T) {
@@ -467,7 +428,7 @@ func TestSchemaValidationMiddleware_PartialResponse(t *testing.T) {
 
 		responses, errs := collect(context.Background(), wrapped, req)
 		require.Len(t, errs, 1)
-		assert.Contains(t, errs[0].Error(), "no final response")
+		require.ErrorIs(t, errs[0], model.ErrNoResponse)
 		// Partial response should still be yielded
 		require.Len(t, responses, 1)
 		assert.True(t, responses[0].Partial)

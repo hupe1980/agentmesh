@@ -9,6 +9,7 @@ import (
 // ExecutionEvent represents a comprehensive execution event with rich metadata.
 // This is the enhanced event structure for the redesigned visualization system.
 type ExecutionEvent struct {
+	Attempt   uint64    `json:"attempt,omitempty"`
 	ID        string    `json:"id"`                  // Unique event ID
 	RunID     string    `json:"run_id"`              // Run identifier
 	Type      EventType `json:"type"`                // Event type
@@ -79,7 +80,11 @@ type EventFilter struct {
 
 // ConvertGraphEvent converts a event.Event to an ExecutionEvent.
 func ConvertGraphEvent(graphEvent event.Event, runID string) ExecutionEvent {
+	if graphEvent.RunID != "" {
+		runID = graphEvent.RunID
+	}
 	event := ExecutionEvent{
+		Attempt:   graphEvent.Attempt,
 		ID:        generateEventID(),
 		RunID:     runID,
 		Type:      mapGraphEventType(graphEvent.Type),

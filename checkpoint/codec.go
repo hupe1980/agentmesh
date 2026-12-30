@@ -34,12 +34,11 @@ func encodeValue(v any) (any, string) {
 	return v, ""
 }
 
-
 // MarshalJSON encodes the format version and message kinds alongside state.
 func (cp Checkpoint) MarshalJSON() ([]byte, error) {
 	cp.State = maps.Clone(cp.State)
 	cp.PendingWrites = slices.Clone(cp.PendingWrites)
-	w := wire{snapshot: (*snapshot)(&cp), Format: 1, Kinds: map[string]string{}, PendingKinds: map[int]string{}}
+	w := wire{snapshot: (*snapshot)(&cp), Format: 2, Kinds: map[string]string{}, PendingKinds: map[int]string{}}
 	for k, v := range cp.State {
 		if x, kind := encodeValue(v); kind != "" {
 			cp.State[k] = x
@@ -88,7 +87,7 @@ func (cp *Checkpoint) UnmarshalJSON(data []byte) error {
 	if err := d.Decode(&w); err != nil {
 		return err
 	}
-	if w.Format != 1 {
+	if w.Format != 2 {
 		return fmt.Errorf("unsupported checkpoint format %d", w.Format)
 	}
 	for k, kind := range w.Kinds {

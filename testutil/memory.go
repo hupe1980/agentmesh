@@ -2,16 +2,18 @@ package testutil
 
 import (
 	"context"
+	"math"
+	"slices"
 	"sync"
 
 	"github.com/hupe1980/agentmesh/memory"
 	"github.com/hupe1980/agentmesh/message"
 )
 
-// MockMemory is a configurable mock implementation of memory.Memory.
+// MockMemory delegates to SimpleMemory unless overridden by a callback.
 type MockMemory struct {
-	mu       sync.Mutex
-	sessions map[string][]message.Message
+	mu    sync.Mutex
+	store *memory.SimpleMemory
 
 	StoreFunc    func(ctx context.Context, sessionID string, messages []message.Message) error
 	RecallFunc   func(ctx context.Context, sessionID string, filter memory.RecallFilter) ([]message.Message, error)
@@ -19,52 +21,32 @@ type MockMemory struct {
 	SessionsFunc func(ctx context.Context) ([]string, error)
 }
 
-// NewMockMemory creates a new MockMemory with in-memory storage.
-func NewMockMemory() *MockMemory {
-	return &MockMemory{
-		sessions: make(map[string][]message.Message),
+// NewMockMemory creates an empty conversation store.
+func NewMockMemory() *MockMemory { return &MockMemory{} }
+
+func (m *MockMemory) backend() *memory.SimpleMemory {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.store == nil {
+		m.store = memory.NewSimpleMemory(0)
 	}
+	return m.store
 }
 
-// Store persists messages for a given session.
+// Store persists messages for a session.
 func (m *MockMemory) Store(ctx context.Context, sessionID string, messages []message.Message) error {
 	if m.StoreFunc != nil {
 		return m.StoreFunc(ctx, sessionID, messages)
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.sessions == nil {
-		m.sessions = make(map[string][]message.Message)
-	}
-
-	m.sessions[sessionID] = append(m.sessions[sessionID], messages...)
-	return nil
+	return m.backend().Store(ctx, sessionID, messages)
 }
 
-// Recall retrieves messages for a session.
+// Recall returns copies of matching messages, newest first.
 func (m *MockMemory) Recall(ctx context.Context, sessionID string, filter memory.RecallFilter) ([]message.Message, error) {
 	if m.RecallFunc != nil {
 		return m.RecallFunc(ctx, sessionID, filter)
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	msgs, ok := m.sessions[sessionID]
-	if !ok {
-		return []message.Message{}, nil
-	}
-
-	k := filter.K
-	if k <= 0 {
-		k = 10
-	}
-	if k < len(msgs) {
-		return msgs[len(msgs)-k:], nil
-	}
-	return msgs, nil
+	return m.backend().Recall(ctx, sessionID, filter)
 }
 
 // Clear removes all messages for a session.
@@ -72,56 +54,32 @@ func (m *MockMemory) Clear(ctx context.Context, sessionID string) error {
 	if m.ClearFunc != nil {
 		return m.ClearFunc(ctx, sessionID)
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	delete(m.sessions, sessionID)
-	return nil
+	return m.backend().Clear(ctx, sessionID)
 }
 
-// Sessions returns all session IDs.
+// Sessions lists all session IDs.
 func (m *MockMemory) Sessions(ctx context.Context) ([]string, error) {
 	if m.SessionsFunc != nil {
 		return m.SessionsFunc(ctx)
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	ids := make([]string, 0, len(m.sessions))
-	for id := range m.sessions {
-		ids = append(ids, id)
-	}
-	return ids, nil
+	return m.backend().Sessions(ctx)
 }
 
-// GetStoredMessages returns all stored messages for a session (for test assertions).
+// GetStoredMessages returns owned copies in insertion order for assertions.
 func (m *MockMemory) GetStoredMessages(sessionID string) []message.Message {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if msgs, ok := m.sessions[sessionID]; ok {
-		result := make([]message.Message, len(msgs))
-		copy(result, msgs)
-		return result
-	}
-	return []message.Message{}
+	msgs, _ := m.backend().Recall(context.Background(), sessionID, memory.RecallFilter{K: math.MaxInt})
+	slices.Reverse(msgs)
+	return msgs
 }
 
 // MessageCount returns the total number of messages stored for a session.
-func (m *MockMemory) MessageCount(sessionID string) int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.sessions[sessionID])
-}
+func (m *MockMemory) MessageCount(sessionID string) int { return len(m.GetStoredMessages(sessionID)) }
 
-// Reset clears all sessions.
+// Reset clears all stored messages.
 func (m *MockMemory) Reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.sessions = make(map[string][]message.Message)
+	m.store = nil
 }
 
-// Ensure MockMemory implements memory.Memory
 var _ memory.Memory = (*MockMemory)(nil)

@@ -99,7 +99,6 @@ func NewExecutor(mdl Model, opts ...ExecutorOption) Executor {
 // It records metrics and logs errors.
 func (e *DefaultExecutor) handleGenerationError(
 	ctx context.Context,
-	_ *Request,
 	err error,
 	startTime time.Time,
 	yield func(*Response, error) bool,
@@ -118,7 +117,7 @@ func (e *DefaultExecutor) handleGenerationError(
 
 	errorCounter := mp.Counter("model.errors")
 	errorCounter.Add(ctx, 1, metrics.Attr{Key: modelField, Value: e.name})
-	logger.Error("model generation failed", modelField, e.name, "error", err, "duration_ms", duration.Milliseconds())
+	logger.Error("model generation failed", modelField, e.name, "duration_ms", duration.Milliseconds())
 
 	// Publish model error event
 	event.Publish(ctx, event.Event{
@@ -128,17 +127,27 @@ func (e *DefaultExecutor) handleGenerationError(
 			modelField:    e.name,
 			"duration_ms": duration.Milliseconds(),
 		},
-		Error: err.Error(),
+		Error: "model generation failed",
 	})
 
 	yield(nil, err)
 }
 
 // Generate executes a model generation with full lifecycle management.
-// See Executor.Generate interface documentation for details.
+// A stream produces previews followed by one complete response or one error.
+// An empty or incomplete stream returns ErrNoResponse. Breaking iteration
+// cancels the provider context before its iterator unwinds.
 func (e *DefaultExecutor) Generate(ctx context.Context, req *Request) iter.Seq2[*Response, error] {
 	return func(yield func(*Response, error) bool) {
-		// 1. Start observability span
+		if err := ctx.Err(); err != nil {
+			yield(nil, err)
+			return
+		}
+		if req == nil {
+			yield(nil, ErrNoResponse)
+			return
+		}
+		// Start observability span
 		tp := trace.FromContext(ctx)
 		tracer := tp.Tracer("agentmesh.model")
 		ctx, span := tracer.Start(ctx, "model.generate",
@@ -170,40 +179,16 @@ func (e *DefaultExecutor) Generate(ctx context.Context, req *Request) iter.Seq2[
 			},
 		})
 
-		// 5. Call underlying model and process responses
-		hasResponse := false
-		var lastResp *Response
-		for resp, err := range e.model.Generate(ctx, req) {
-			if err != nil {
-				e.handleGenerationError(ctx, req, err, startTime, yield, &spanErr)
-				return
-			}
-
-			hasResponse = true
-			lastResp = resp
-
-			// 6b. Record success metrics (per response chunk)
-			if resp.Usage != nil {
-				tokensUsed := mp.Counter("model.tokens_used")
-				tokensUsed.Add(ctx, float64(resp.Usage.TotalTokens),
-					metrics.Attr{Key: modelField, Value: e.name},
-					metrics.Attr{Key: "type", Value: "total"})
-			}
-
-			// 7. Yield response to consumer
-			if !yield(resp, nil) {
-				return // Consumer stopped iteration
-			}
+		lastResp, err := e.generate(ctx, req, yield)
+		if err != nil {
+			e.handleGenerationError(ctx, err, startTime, yield, &spanErr)
+			return
 		}
-
-		if !hasResponse {
-			// No responses were generated
-			spanErr = ErrNoResponse
-			yield(nil, ErrNoResponse)
+		if lastResp == nil { // The consumer stopped while reading previews.
 			return
 		}
 
-		// 8. Record final metrics after all responses
+		// Record final metrics
 		duration := time.Since(startTime)
 		histogram := mp.Histogram("model.duration_ms")
 		histogram.Record(ctx, float64(duration.Milliseconds()),
@@ -215,22 +200,58 @@ func (e *DefaultExecutor) Generate(ctx context.Context, req *Request) iter.Seq2[
 			modelField:    e.name,
 			"duration_ms": duration.Milliseconds(),
 		}
-		if lastResp != nil {
-			if lastResp.Usage != nil {
-				eventData["usage"] = map[string]any{
-					"prompt_tokens":     lastResp.Usage.PromptTokens,
-					"completion_tokens": lastResp.Usage.CompletionTokens,
-					"total_tokens":      lastResp.Usage.TotalTokens,
-				}
+		if lastResp.Usage != nil {
+			eventData["usage"] = map[string]any{
+				"prompt_tokens":     lastResp.Usage.PromptTokens,
+				"completion_tokens": lastResp.Usage.CompletionTokens,
+				"total_tokens":      lastResp.Usage.TotalTokens,
 			}
-			if lastResp.FinishReason != "" {
-				eventData["finish_reason"] = lastResp.FinishReason
-			}
+			mp.Counter("model.tokens_used").Add(ctx, float64(lastResp.Usage.TotalTokens),
+				metrics.Attr{Key: modelField, Value: e.name}, metrics.Attr{Key: "type", Value: "total"})
+		}
+		if lastResp.FinishReason != "" {
+			eventData["finish_reason"] = lastResp.FinishReason
 		}
 		event.Publish(ctx, event.Event{
 			Type:      event.EventModelComplete,
 			Timestamp: time.Now(),
 			Data:      eventData,
 		})
+		yield(lastResp, nil)
 	}
+}
+
+// A final response becomes publishable only after clean iterator termination.
+func (e *DefaultExecutor) generate(ctx context.Context, req *Request, yield func(*Response, error) bool) (*Response, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var final *Response
+	for resp, err := range e.model.Generate(ctx, req) {
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if resp == nil || resp.Message == nil || final != nil {
+			cancel()
+			return nil, ErrNoResponse
+		}
+		if !resp.Partial {
+			final = resp
+			continue
+		}
+		if !yield(resp, nil) {
+			cancel()
+			return nil, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if final == nil {
+		return nil, ErrNoResponse
+	}
+	return final, nil
 }

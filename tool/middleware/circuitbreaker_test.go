@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -78,8 +79,11 @@ func TestCircuitBreakerMiddleware_Wrap(t *testing.T) {
 		// Next request should be rejected without calling executor
 		exec2 := mw.Wrap(mockToolExecutor("success"))
 		results, err := exec2.Execute(context.Background(), calls)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, ErrCircuitBreakerOpen)
 		require.Len(t, results, 1)
+		require.Equal(t, calls[0].Name, results[0].ToolName)
+		require.Equal(t, calls[0].ID, results[0].ToolCallID)
+		require.ErrorIs(t, results[0].Error, tool.ErrSkipped)
 		assert.ErrorIs(t, results[0].Error, ErrCircuitBreakerOpen)
 	})
 
@@ -160,7 +164,7 @@ func TestCircuitBreakerMiddleware_Wrap(t *testing.T) {
 		}
 
 		results, err := exec.Execute(context.Background(), calls)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, ErrCircuitBreakerOpen)
 		require.Len(t, results, 2)
 		assert.ErrorIs(t, results[0].Error, ErrCircuitBreakerOpen)
 		assert.ErrorIs(t, results[1].Error, ErrCircuitBreakerOpen)
@@ -250,5 +254,35 @@ func TestCircuitState_String(t *testing.T) {
 		t.Parallel()
 		unknown := CircuitState(99)
 		assert.Contains(t, unknown.String(), "unknown")
+	})
+}
+
+func TestCircuitSingleProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := []tool.Call{{ID: "a", Name: "write", Arguments: "{}"}}
+		breaker := NewCircuitBreakerMiddleware(2, time.Second)
+		fail := breaker.Wrap(erroringToolExecutor(assert.AnError))
+		_, _ = fail.Execute(t.Context(), calls)
+		_, _ = fail.Execute(t.Context(), calls)
+		require.Equal(t, StateOpen, breaker.State())
+		time.Sleep(2 * time.Second)
+		probing, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		probe := breaker.Wrap(tool.WrapFunc(func(context.Context, []tool.Call) ([]tool.ExecutionResult, error) {
+			close(probing)
+			<-release
+			return nil, assert.AnError
+		}))
+		go func() {
+			defer close(done)
+			_, _ = probe.Execute(t.Context(), calls)
+		}()
+		<-probing
+		result, err := breaker.Wrap(mockToolExecutor("unexpected")).Execute(t.Context(), calls)
+		close(release)
+		<-done
+		require.ErrorIs(t, err, ErrCircuitBreakerOpen)
+		require.ErrorIs(t, result[0].Error, tool.ErrSkipped)
+		require.Equal(t, "a", result[0].ToolCallID)
+		require.Equal(t, StateOpen, breaker.State())
 	})
 }

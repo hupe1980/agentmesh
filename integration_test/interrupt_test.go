@@ -108,7 +108,7 @@ func TestInterrupt_WithApproval(t *testing.T) {
 	}, graph.END)
 	g.InterruptBefore("sensitive")
 	g.Start("sensitive")
-	g.WithCheckpointer(checkpointer, runID)
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, runID)
 
 	compiled, err := g.Build()
 	require.NoError(t, err)
@@ -153,7 +153,7 @@ func TestInterrupt_WithRejection(t *testing.T) {
 		return graph.Set(resultKey, "executed").End()
 	}, graph.END)
 	g.InterruptBefore("sensitive")
-	g.Start("sensitive").WithCheckpointer(checkpoint.NewInMemoryCheckpointer(), "review")
+	g.Start("sensitive").WithWorkflow("test", 1).WithCheckpointer(checkpoint.NewInMemoryCheckpointer(), "review")
 
 	compiled, err := g.Build()
 	require.NoError(t, err)
@@ -204,7 +204,7 @@ func TestInterrupt_MultipleNodes(t *testing.T) {
 	g.InterruptBefore("step1")
 	g.InterruptBefore("step2")
 	g.Start("step1")
-	g.WithCheckpointer(checkpointer, runID)
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, runID)
 
 	compiled, err := g.Build()
 	require.NoError(t, err)
@@ -273,7 +273,7 @@ func TestInterrupt_ChainWithPartialApproval(t *testing.T) {
 	g.InterruptBefore("step1")
 	g.InterruptBefore("step2")
 	g.Start("step1")
-	g.WithCheckpointer(checkpointer, runID)
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, runID)
 
 	compiled, err := g.Build()
 	require.NoError(t, err)

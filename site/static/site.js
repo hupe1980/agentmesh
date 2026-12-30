@@ -23,7 +23,7 @@
       if (score >= 0) matches.push({ page, score });
     }
     matches.sort((a, b) => b.score - a.score);
-    status.textContent = matches.length ? matches.length + ' matching guides' : 'No matches. Try a node name or a package.';
+    status.textContent = matches.length ? matches.length + (matches.length === 1 ? ' matching guide' : ' matching guides') : 'No matches. Try a node name or a package.';
     results.replaceChildren();
     for (const { page } of matches) {
       const row = document.createElement('li');

@@ -9,25 +9,6 @@ import (
 	"github.com/hupe1980/agentmesh/tool"
 )
 
-// This file defines common options that work across multiple agent types.
-//
-// The key design pattern here is using embedded structs to share common configuration.
-// Both reActOptions and supervisorOptions embed commonOptions, which allows us to:
-//
-//  1. Define option functions once (WithInstructions, WithMaxIterations, etc.)
-//  2. Use the same functions with both ReAct and Supervisor agents
-//  3. Avoid code duplication and naming conflicts
-//
-// The sharedOption type implements both ReActOption and SupervisorOption interfaces,
-// allowing a single option function to work with any agent type that has embedded commonOptions.
-//
-// Example usage:
-//
-//	// Same option works for both agent types
-//	reactAgent, _ := agent.NewReAct(model, agent.WithInstructions("..."), agent.WithMaxIterations(10))
-//	supervisor, _ := agent.NewSupervisor(model, agent.WithInstructions("..."), agent.WithMaxIterations(10))
-
-// commonOptions holds configuration shared across all agent types.
 type commonOptions struct {
 	instructions    *Instructions // Dynamic instructions (supports templates and providers)
 	maxIterations   int
@@ -97,7 +78,7 @@ func WithInstructionsFunc(f func(context.Context, graph.Scope) (string, error)) 
 	}
 }
 
-// WithMaxIterations sets the maximum number of graph steps per run.
+// WithMaxIterations caps graph steps per turn, including work before a pause.
 // Each model or tool node consumes one step. The default is ten.
 func WithMaxIterations(n int) SharedOption {
 	return func(c *commonOptions) {

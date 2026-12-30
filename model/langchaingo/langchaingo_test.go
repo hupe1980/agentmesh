@@ -46,7 +46,6 @@ func TestNewModel(t *testing.T) {
 		assert.NotNil(t, m)
 		assert.Equal(t, 0.7, m.opts.Temperature)
 		assert.Equal(t, 4096, m.opts.MaxTokens)
-		assert.False(t, m.opts.Streaming)
 	})
 
 	t.Run("success with custom options", func(t *testing.T) {
@@ -54,7 +53,6 @@ func TestNewModel(t *testing.T) {
 		m, err := NewModel(mock,
 			WithTemperature(0.5),
 			WithMaxTokens(2048),
-			WithStreaming(true),
 			WithStopWords("stop1", "stop2"),
 		)
 
@@ -62,7 +60,6 @@ func TestNewModel(t *testing.T) {
 		assert.NotNil(t, m)
 		assert.Equal(t, 0.5, m.opts.Temperature)
 		assert.Equal(t, 2048, m.opts.MaxTokens)
-		assert.True(t, m.opts.Streaming)
 		assert.Equal(t, []string{"stop1", "stop2"}, m.opts.StopWords)
 	})
 
@@ -152,17 +149,10 @@ func TestModel_Capabilities(t *testing.T) {
 		assert.Equal(t, 4096, caps.MaxOutputTokens)
 		assert.Equal(t, []string{"text"}, caps.SupportedModalities)
 	})
-
-	t.Run("streaming enabled", func(t *testing.T) {
-		m, _ := NewModel(mock, WithStreaming(true))
-		caps := m.Capabilities()
-
-		assert.True(t, caps.Streaming)
-	})
 }
 
 func TestModel_Generate(t *testing.T) {
-	t.Run("simple text response", func(t *testing.T) {
+	t.Run("streaming request returns one complete response", func(t *testing.T) {
 		mock := &mockLLM{
 			generateContentFunc: func(ctx context.Context, messages []llms.MessageContent, options ...llms.CallOption) (*llms.ContentResponse, error) {
 				return &llms.ContentResponse{
@@ -178,6 +168,7 @@ func TestModel_Generate(t *testing.T) {
 
 		m, _ := NewModel(mock)
 		req := &model.Request{
+			Stream: true,
 			Messages: []message.Message{
 				message.NewHumanMessageFromText("Hi"),
 			},

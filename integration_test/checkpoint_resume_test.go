@@ -296,7 +296,7 @@ func TestCheckpointResume_GraphWithCheckpointer(t *testing.T) {
 	g.Start("process")
 
 	// Set checkpointer on graph before building
-	g.WithCheckpointer(checkpointer, "checkpointed-run")
+	g.WithWorkflow("test", 1).WithCheckpointer(checkpointer, "checkpointed-run")
 
 	compiled, err := g.Build()
 	require.NoError(t, err)

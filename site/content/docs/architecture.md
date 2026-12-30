@@ -1,6 +1,6 @@
 +++
 title = "Architecture"
-description = "A compiled graph delegates scheduling to Pregel and owns the state and persistence rules."
+description = "AgentMesh runs Go nodes in parallel steps. Each node reads the same snapshot. Successful writes merge in node-name order."
 weight = 140
 [extra]
 group = "Runtime"
@@ -13,10 +13,10 @@ example = "parallel_tasks"
    guards can pause the entire group before any sibling starts.
 2. Workers read a shared snapshot. Each node stages a command in its own slot.
    The runtime retains outgoing messages until the workers succeed.
-3. At the barrier the graph reduces writes in lexical node order, computes the
-   unique successor names and checks after guards.
-4. The checkpointer saves the continuation when due. It also saves completed
-   work before an after-guard and records pauses and terminal steps.
+3. At the barrier the graph stages writes and collects unique successors.
+   A configured store saves prepared work before an after-guard.
+4. The graph commits writes in node-name order and evaluates after-guards.
+   The store saves scheduled checkpoints, pauses, exhausted turns and terminal steps.
 5. The next group drains its mailboxes. With no remaining nodes the run ends.
 
 ## Where ordering stops

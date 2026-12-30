@@ -129,3 +129,42 @@ func TestMockModel_Stream(t *testing.T) {
 	require.True(t, ok, "Expected first part to be TextPart")
 	assert.Equal(t, "Streaming", textPart.Text)
 }
+
+func TestCollectorsRejectUnfinishedResponses(t *testing.T) {
+	partial := &model.Response{Partial: true, Message: message.NewAIMessageFromText(`{"ok":true}`)}
+	final := &model.Response{Message: partial.Message}
+	for _, trial := range []struct {
+		name      string
+		responses []*model.Response
+	}{
+		{"empty", nil},
+		{"partial-only", []*model.Response{partial}},
+		{"nil-response", []*model.Response{nil}},
+		{"missing-message", []*model.Response{{}}},
+		{"duplicate-final", []*model.Response{final, final}},
+		{"trailing-preview", []*model.Response{final, partial}},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			seq := func(yield func(*model.Response, error) bool) {
+				for _, response := range trial.responses {
+					if !yield(response, nil) {
+						return
+					}
+				}
+			}
+			last, err := model.Last(seq)
+			require.ErrorIs(t, err, model.ErrNoResponse)
+			require.Nil(t, last)
+			data, err := model.LastStructured[map[string]bool](seq)
+			require.ErrorIs(t, err, model.ErrNoResponse)
+			require.Nil(t, data)
+			out, err := model.Collect(seq)
+			require.ErrorIs(t, err, model.ErrNoResponse)
+			if trial.name == "partial-only" {
+				require.Equal(t, []*model.Response{partial}, out)
+			} else {
+				require.Empty(t, out)
+			}
+		})
+	}
+}

@@ -1,11 +1,15 @@
 +++
 title = "Builder API"
-description = "Build once, check construction errors, then consume a run iterator for each input."
+description = "Declare Go nodes and routes with graph.New, compile the graph once with Build and iterate over each run."
 weight = 30
 [extra]
 group = "Start here"
 example = "builder_api"
 +++
+
+For durable graphs, set `WithWorkflow(name, revision)` and
+`WithCheckpointer(store, runID)` before `Build`. See
+[checkpointing](@/docs/checkpointing.md) for restart and review.
 
 ## Build a graph
 
@@ -44,4 +48,4 @@ also rejects cycles and disconnected nodes. Use the default mode for agent loops
 `graph.Subgraph(child, inputMapper, outputMapper, "next")` adapts a child graph
 to a node. Declare `"next"` in the parent node's target list too. A child has
 its own state. The output mapper receives its last message, which can be nil.
-[Run the complete chain](https://github.com/hupe1980/agentmesh/blob/v0.1.0/examples/subgraph/main.go).
+[Run the complete chain](https://github.com/hupe1980/agentmesh/blob/v0.2.0/examples/subgraph/main.go).

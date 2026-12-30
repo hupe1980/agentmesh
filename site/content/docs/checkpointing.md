@@ -1,6 +1,6 @@
 +++
 title = "Checkpointing, human approval and recovery"
-description = "Save the complete state and the next nodes. A decision after a completed node continues at its successors."
+description = "Save a workflow, review exact tool arguments and resume at the next safe step after a restart."
 weight = 100
 [extra]
 group = "Data and state"
@@ -13,7 +13,7 @@ Configure the builder before calling `Build`. Use a fresh run ID for each indepe
 
 ```go
 store := checkpoint.NewInMemoryCheckpointer()
-builder.WithCheckpointer(store, "order-7").InterruptBefore("ship")
+builder.WithWorkflow("orders", 1).WithCheckpointer(store, "order-7").InterruptBefore("ship")
 g, err := builder.Build()
 if err != nil {
     return err
@@ -25,18 +25,32 @@ if !errors.As(err, &pause) {
 }
 ```
 
-An in-memory store disappears when its process exits. For a restart use
-`sqlcp.NewSQLiteCheckpointer(ctx, db)` with the package
-`github.com/hupe1980/agentmesh/checkpoint/sql` imported as `sqlcp`.
-[The SQLite test](https://github.com/hupe1980/agentmesh/blob/v0.1.0/integration_test/durable_test.go) closes and reopens
-the database, reconstructs the graph and checks message text and a large integer.
+Keep the workflow name and revision stable across compatible deployments.
+Change the revision when state, routes, guard rules or actions change.
+A mismatch returns `graph.ErrIncompatibleCheckpoint` before any node runs.
+
+For recovery after a process exit, use a durable store such as
+`sqlcp.NewSQLiteCheckpointer(ctx, db)`. Import `checkpoint/sql` as `sqlcp`.
+The in-memory store lasts only for the life of the process.
+
+## How many steps remain after resume?
+
+A parallel group costs one step. With a limit of three, pausing after the
+model requests a tool leaves two steps for the batch and the final answer.
+
+`graph.WithMaxIterations(n)` can lower the saved ceiling. A larger value
+cannot replenish it. At the limit the graph saves progress even between
+scheduled checkpoints. A review of completed work can still finish. Pending
+successors return `pregel.ErrMaxIterationsExceeded` before dispatch.
+
+`Continue` starts a fresh allowance on a finished run. Count external requests,
+retries, child graphs and token use separately.
 
 ## Request human approval and resume
 
-Read the pending request with `store.Load(ctx, "order-7")`. Authorize the reviewer
-and confirm that the displayed request is still current under a single-writer
-lock. Supply all decisions for a parallel pause together. This fragment assumes
-one pending node called `ship` and an affirmative decision from the reviewer.
+Authorize the reviewer. Under a single-writer lock, confirm that the displayed
+request is current with `store.Load(ctx, "order-7")`. Submit all decisions for
+a parallel pause together. This example approves one pending node.
 
 ```go
 decision := &graph.ApprovalResponse{
@@ -58,26 +72,49 @@ return err
 | Missing run | `graph.ErrCheckpointNotFound` |
 | Store fails | A wrapped error by default. Saving a pause is mandatory |
 
-Keep the ID from the request the reviewer saw. Fetching a new ID at submission time
-could apply an old answer to a different action. In a loop, each review gets a
-fresh ID. With a configured store, `Resume` always loads the latest snapshot.
-Use `WithCheckpoint` only when the host manages its own snapshots. Never accept a raw checkpoint or run ID as proof of identity.
-`WithResumeValue(pause.PauseID, "ask", "city", "Paris")` writes an input **and
-approves** its node. If the answer activates another guard, review the expanded
-group together. `WithStateUpdates` applies only to unpaused runs. Supplying updates on a completed
-run intentionally starts a new turn from the entry points.
+Use the pause ID the reviewer saw. Fetching a new ID at submission time
+could approve a different action. With a configured store, `Resume` loads
+the latest snapshot. Use `WithCheckpoint` only for host-managed snapshots.
+
+## Review agent tools
+
+Pass `agent.WithToolReview` to `agent.NewReAct`. Provide the store, a
+`checkpoint.Workflow` and an `Authorize` function. Start the job with
+`graph.WithRunID("order-7")`. Each proposed tool batch pauses before the first call.
+
+1. Authenticate the reviewer and load the authorized run. Use `agent.PendingToolCalls(cp)`
+   to display **every** call ID, name and argument string in order. Retain the displayed pause ID.
+2. Submit one decision with `graph.WithApproval(cp.PauseID, cp.PausedNodes[0], decision)`.
+   Rejection blocks this attempt. The host decides whether to close the request permanently.
+3. The host policy runs again before dispatch. Return an error for disallowed calls.
+   For allowed calls return a stable, non-secret scope and tool revision, such as
+   `shop-7/label-v2`. A changed scope, definition or request invalidates approval.
+
+Reviewed calls run sequentially. Reconcile earlier effects if a later call
+fails. Protect checkpoint contents and keep credentials out of arguments.
+[Run the offline example](https://github.com/hupe1980/agentmesh/blob/v0.2.0/examples/reviewed_tools/main.go).
+
+## Collect input or start a new turn
+
+Register a typed key, then declare it on the waiting node with
+`builder.InterruptBefore("ask", graph.WithInputKey(city))`. Supply
+`graph.WithResumeValue(pause.PauseID, "ask", city.Name(), "Paris")` on resume.
+The answer approves that input node only. If the same group includes an action,
+review it under the new pause ID after the answer is applied.
+
+To start a new turn, read the finished checkpoint under the run's writer lock.
+Use `g.Continue(ctx, runID, cp.Superstep, map[string]any{city.Name(): "Rome"})`.
+Consume its iterator. A stale step, unfinished head or empty input returns
+`graph.ErrInvalidContinuation`. The step protects against a delayed request
+after the next save. A crash before that save can still repeat work. Never
+reuse a deleted run ID.
 
 ## Recover a failed review
 
-Before running an after-guard, a configured store saves the completed nodes
-and pending writes. This also happens for nodes without updates and between
-scheduled checkpoints. If the guard fails, call `Resume` without edits. The
-runtime restores the post-action state and runs the guard again. Successors
-wait for any required approval. Make guards safe to repeat.
-
-A failed save is an error. Reconcile any external effect that may have occurred
-before the last successful save. Apply `WithStateUpdates` only after a step is
-committed and any review has been resolved.
+The store saves completed nodes and pending writes before evaluating an
+after-guard. If the guard fails, call `Resume` without edits. The runtime
+rechecks the guard on restored state without repeating the completed group.
+Make guards safe to repeat. If a save fails, reconcile external effects first.
 
 ## Recover a shipment after a process exit
 
@@ -87,39 +124,17 @@ request. The shipping service must record the key and the shipment together,
 return the existing receipt on an identical retry and reject a different request
 under the same key. A second shipment needs a new key.
 
-The [recovery test](https://github.com/hupe1980/agentmesh/blob/v0.1.0/integration_test/process_recovery_test.go)
-stops a process at four points. A separate SQLite file stands in for the
-shipping service. These are counts after the replacement process finishes.
-
-| Exit point | Requests | Shipments |
-| --- | ---: | ---: |
-| Before dispatch | 1 | 1 |
-| After acceptance, before the next save | 2 | 1 |
-| After saving pending writes | 1 | 1 |
-| After the final commit | 1 | 1 |
-| After acceptance, with deduplication disabled | 2 | 2 |
-
-```sh
-go test -count=1 -run 'Test(ProcessRecovery|ShipmentBindsPayloadToReceipt)' ./integration_test
-```
-
-The fixture saves the destination, quantity and business key before dispatch.
-Reusing the key with a different destination or quantity returns a conflict
-and leaves the original receipt intact. A new shipment needs a new key.
-If the service cannot deduplicate, check its records before retrying. A pause ID
-identifies a review and can change independently of the shipment.
+A crash between acceptance and the next save can produce two requests.
+In the [process recovery test](https://github.com/hupe1980/agentmesh/blob/v0.2.0/integration_test/process_recovery_test.go),
+the receiver creates one shipment with deduplication and two without it.
+The pause ID identifies a review and can change independently of the shipment.
 
 ## Triage pending reviews
 
-`ListPendingApprovals` returns at most one group per run. Only the newest step
-can qualify. Groups sort by the earliest pending request, with the checkpoint
-time as a fallback. Undated groups come last. Run IDs break ties. Encrypted
-readers sort after decryption.
-
-SQL filters current pending rows. DynamoDB scans keys and pending flags, then
-reloads each candidate. Keep scans off the request path. A queue can change
-while you read it. Authorize the reviewer and verify the current pause before
-submitting a decision.
+`ListPendingApprovals` shows at most one group per run, ordered by the
+earliest pending request. Only the latest step qualifies. DynamoDB scans
+keys and pending flags, so keep listing off the request path. Recheck
+the current pause before accepting a decision.
 
 ## Store and inspect history
 

@@ -25,9 +25,6 @@ type Options struct {
 
 	// StopWords are sequences that will stop generation when encountered.
 	StopWords []string
-
-	// Streaming enables streaming mode when true.
-	Streaming bool
 }
 
 // Option is a function that configures Options.
@@ -54,13 +51,6 @@ func WithStopWords(stopWords ...string) Option {
 	}
 }
 
-// WithStreaming enables or disables streaming mode.
-func WithStreaming(enabled bool) Option {
-	return func(o *Options) {
-		o.Streaming = enabled
-	}
-}
-
 // Model wraps a LangChainGo llms.Model to implement the AgentMesh model.Model interface.
 type Model struct {
 	llm   llms.Model
@@ -78,7 +68,6 @@ func NewModel(llm llms.Model, optFns ...Option) (*Model, error) {
 	opts := Options{
 		Temperature: 0.7,
 		MaxTokens:   4096,
-		Streaming:   false,
 	}
 
 	for _, fn := range optFns {
@@ -112,10 +101,10 @@ func (m *Model) BindTools(tools ...tool.Tool) *Model {
 
 // Capabilities returns the features supported by this model adapter.
 // Note: LangChainGo doesn't expose capability introspection, so we return
-// conservative defaults. Streaming support depends on the underlying model.
+// conservative defaults. This adapter returns a single final response.
 func (m *Model) Capabilities() model.Capabilities {
 	return model.Capabilities{
-		Streaming:           m.opts.Streaming,
+		Streaming:           false,
 		Tools:               true, // Assume tools support; will error at runtime if not supported
 		StructuredOutput:    false,
 		NativeReasoning:     false,
@@ -129,7 +118,7 @@ func (m *Model) Capabilities() model.Capabilities {
 }
 
 // Generate executes a generation request against the wrapped LangChainGo model.
-// Returns an iterator that yields model.Response as generation progresses.
+// It returns one complete response even when the caller requests streaming.
 func (m *Model) Generate(ctx context.Context, req *model.Request) iter.Seq2[*model.Response, error] {
 	return func(yield func(*model.Response, error) bool) {
 		if req == nil || len(req.Messages) == 0 {
@@ -347,7 +336,7 @@ func (m *Model) convertTools(tools []tool.Tool) []llms.Tool {
 
 // convertResponse converts a LangChainGo ContentResponse to AgentMesh Response.
 func (m *Model) convertResponse(resp *llms.ContentResponse) (*model.Response, error) {
-	if resp == nil || len(resp.Choices) == 0 {
+	if resp == nil || len(resp.Choices) == 0 || resp.Choices[0] == nil {
 		return nil, model.ErrNoResponse
 	}
 
@@ -397,6 +386,9 @@ func (m *Model) convertResponse(resp *llms.ContentResponse) (*model.Response, er
 		})
 	}
 
+	if len(parts) == 0 {
+		return nil, model.ErrNoResponse
+	}
 	msg := message.NewAIMessage(parts)
 	msg.ToolCalls = toolCalls
 

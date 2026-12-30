@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -97,6 +98,8 @@ func storageContract(t *testing.T, open openStore) {
 	}
 	checkReviews(t, encrypted)
 	checkRestoredMessage(t, open)
+	checkRecoveryPositions(t, open)
+	checkRecoveryPositions(t, encrypted)
 }
 
 func checkReviews(t *testing.T, open openStore) {
@@ -136,7 +139,7 @@ func checkReviews(t *testing.T, open openStore) {
 
 func checkRestoredMessage(t *testing.T, open openStore) {
 	ctx := t.Context()
-	build := func() *graph.Graph {
+	build := func(revision uint64) *graph.Graph {
 		g, err := graph.New().Node("use", func(_ context.Context, s graph.Scope) (*graph.Command, error) {
 			parts := s.LastMessage().Parts()
 			if len(parts) != 2 {
@@ -148,16 +151,71 @@ func checkRestoredMessage(t *testing.T, open openStore) {
 				return graph.Fail(fmt.Errorf("restored data %v and attachment %v", data, parts[1]))
 			}
 			return graph.To(graph.END)
-		}, graph.END).Start("use").InterruptBefore("use").WithCheckpointer(open(), "job").Build()
+		}, graph.END).Start("use").InterruptBefore("use").WithWorkflow("storage-contract", revision).WithCheckpointer(open(), "job").Build()
 		require.NoError(t, err)
 		return g
 	}
 	nested := map[string]any{"qty": 7}
 	msg := message.NewHumanMessage(message.Parts{message.DataPart{Data: map[string]any{"shipment": int64(9007199254740993), "order": nested}}, message.FilePart{File: &message.FileURI{URI: "file:///abc"}}})
-	_, err := graph.Collect(build().Run(ctx, []message.Message{msg}))
+	_, err := graph.Collect(build(1).Run(ctx, []message.Message{msg}))
 	var pause *graph.InterruptError
 	require.ErrorAs(t, err, &pause)
 	nested["qty"] = 9
-	_, err = graph.Collect(build().Resume(ctx, "job", graph.WithApproval(pause.PauseID, "use", &graph.ApprovalResponse{Decision: graph.ApprovalApproved})))
+	_, err = graph.Collect(build(2).Resume(ctx, "job", graph.WithApproval(pause.PauseID, "use", &graph.ApprovalResponse{Decision: graph.ApprovalApproved})))
+	require.ErrorIs(t, err, graph.ErrIncompatibleCheckpoint)
+	_, err = graph.Collect(build(1).Resume(ctx, "job", graph.WithApproval(pause.PauseID, "use", &graph.ApprovalResponse{Decision: graph.ApprovalApproved})))
 	require.NoError(t, err)
+}
+
+// Exercise resume, including the zero-write prepared step and a terminal
+// after-review, through the actual wire representation of every store.
+func checkRecoveryPositions(t *testing.T, open openStore) {
+	t.Helper()
+	ctx := t.Context()
+	const id = "recovery-positions"
+	calls := 0
+	build := func(store checkpoint.Checkpointer) *graph.Graph {
+		node := func(context.Context, graph.Scope) (*graph.Command, error) {
+			calls++
+			return graph.To(graph.END)
+		}
+		g, err := graph.New().Node("ship", node, graph.END).Start("ship").
+			InterruptBefore("ship").InterruptAfter("ship").
+			WithWorkflow("positions", 1).WithCheckpointer(store, id).Build()
+		require.NoError(t, err)
+		return g
+	}
+	decision := func(p *graph.InterruptError) graph.ResumeOption {
+		return graph.WithApproval(p.PauseID, "ship", &graph.ApprovalResponse{Decision: graph.ApprovalApproved})
+	}
+	_, err := graph.Collect(build(open()).Run(ctx, nil))
+	var before, after *graph.InterruptError
+	require.ErrorAs(t, err, &before)
+	require.True(t, before.Before)
+	_, err = graph.Collect(build(stopAtPrepare{open()}).Resume(ctx, id, decision(before)))
+	require.ErrorIs(t, err, errAfterPrepare)
+	require.Equal(t, 1, calls)
+	_, err = graph.Collect(build(open()).Resume(ctx, id))
+	require.ErrorAs(t, err, &after)
+	require.False(t, after.Before)
+	_, err = graph.Collect(build(open()).Resume(ctx, id, decision(after)))
+	require.NoError(t, err)
+	_, err = graph.Collect(build(open()).Resume(ctx, id))
+	require.NoError(t, err)
+	require.Equal(t, 1, calls)
+	require.NoError(t, open().Delete(ctx, id))
+}
+
+var errAfterPrepare = errors.New("stop after prepare")
+
+type stopAtPrepare struct{ checkpoint.Checkpointer }
+
+func (s stopAtPrepare) Save(ctx context.Context, cp *checkpoint.Checkpoint) error {
+	if err := s.Checkpointer.Save(ctx, cp); err != nil {
+		return err
+	}
+	if !cp.Committed {
+		return errAfterPrepare
+	}
+	return nil
 }

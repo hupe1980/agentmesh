@@ -4,7 +4,7 @@ Validation and transformation run as child graphs. The parent passes its latest 
 to each child, appends the child reply and explicitly routes to the next stage. Look for
 both completed stages and the enriched result in the final summary.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/subgraph

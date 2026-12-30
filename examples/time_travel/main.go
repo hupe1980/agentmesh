@@ -51,7 +51,7 @@ func main() {
 	}, graph.END)
 
 	g.Start("step1")
-	g.WithCheckpointer(checkpointer, "time-travel-run")
+	g.WithWorkflow("time-travel", 1).WithCheckpointer(checkpointer, "time-travel-run")
 
 	compiled, err := g.Build()
 	if err != nil {

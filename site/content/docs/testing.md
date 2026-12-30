@@ -1,6 +1,6 @@
 +++
 title = "Testing"
-description = "Exercise the exact command, error and saved continuation that an application will see."
+description = "Test graph execution, checkpoint recovery and tool dispatch locally. Use Docker to compare storage backends."
 weight = 200
 [extra]
 group = "Operations"
@@ -12,7 +12,7 @@ example = "quickstart"
 ```sh
 go test ./examples/quickstart
 go test ./graph -run 'TestParallelGuardHistory|TestLiveCommitMatchesReplay'
-go test ./integration_test -run 'Test(DurableContinuation|StorageContract|ProcessRecovery|Shipment)'
+go test ./integration_test -run 'Test(DurableContinuation|TurnLimitAfterRestart|StorageContract|ProcessRecovery|Shipment)'
 ```
 
 The first test compares the executable example with both published copies.
@@ -37,7 +37,7 @@ need separate checks in your deployment.
 Use `just check` for the full local release checks. The individual commands are useful when diagnosing a failure.
 
 ```sh
-go test -tags=storage -race -count=1 -timeout 5m ./...
+RYUK_RECONNECTION_TIMEOUT=2m go test -tags=storage -race -count=1 -timeout=8m ./...
 go vet -tags=storage ./...
 golangci-lint run --build-tags=storage ./...
 go test -run '^$' -bench '^BenchmarkGraph_' -benchmem ./benchmark_test

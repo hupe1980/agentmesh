@@ -42,9 +42,28 @@ type ManagedValueDescriptor struct {
 	Required bool `json:"required,omitempty"`
 }
 
+// Workflow identifies compatible application code and state. A revision is
+// independent of the checkpoint format and the run's current step.
+type Workflow struct {
+	Name     string `json:"name"`
+	Revision uint64 `json:"revision"`
+}
+
+// Turn records the step immediately before entry and the maximum number
+// of completed groups allowed in this turn. A pause consumes no extra step.
+type Turn struct {
+	StartStep int64 `json:"startStep"`
+	Limit     int   `json:"limit"`
+}
+
 // Checkpoint represents a snapshot of graph execution state at a specific point in time.
 // It captures all information needed to resume execution from that point.
 type Checkpoint struct {
+	Workflow Workflow `json:"workflow"`
+	Turn     Turn     `json:"turn"`
+
+	// AnsweredNodes records input already supplied to a frontier awaiting review.
+	AnsweredNodes []string `json:"answeredNodes,omitempty"`
 	// PendingDecision indexes encrypted snapshots without exposing node names.
 	PendingDecision bool `json:"pendingDecision,omitempty"`
 	// RunID uniquely identifies the execution run

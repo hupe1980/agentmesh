@@ -4,7 +4,7 @@ Inspect saved rounds, then load a fixture whose next node is `validate`. The wor
 continues from that frontier without repeating `init` or `process`. Each independent job
 needs a fresh run ID.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/checkpointing

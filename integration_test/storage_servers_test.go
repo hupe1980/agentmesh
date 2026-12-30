@@ -3,8 +3,8 @@
 package integration_test
 
 import (
+	"context"
 	"fmt"
-	"github.com/moby/moby/api/types/container"
 	"net"
 	"net/netip"
 	"strings"
@@ -19,7 +19,9 @@ import (
 	"github.com/hupe1980/agentmesh/checkpoint"
 	ddb "github.com/hupe1980/agentmesh/checkpoint/dynamodb"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
@@ -64,6 +66,14 @@ func testDynamoDBLocal(t *testing.T) {
 			Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("local", "local", ""), BaseEndpoint: aws.String(endpoint),
 		})
 	}
+	// Docker can accept TCP connections before the local service can handle requests.
+	probe := client()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		ready, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		_, err := probe.ListTables(ready, &dynamodb.ListTablesInput{}, func(o *dynamodb.Options) { o.RetryMaxAttempts = 1 })
+		assert.NoError(c, err)
+	}, time.Minute, 250*time.Millisecond)
 	require.NoError(t, ddb.NewCheckpointer(client()).CreateTable(ctx))
 	require.NoError(t, dynamodb.NewTableExistsWaiter(client()).Wait(ctx, &dynamodb.DescribeTableInput{TableName: aws.String("agentmesh-checkpoints")}, time.Minute))
 	open := func() checkpoint.Checkpointer { return ddb.NewCheckpointer(client()) }

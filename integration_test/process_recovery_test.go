@@ -86,7 +86,7 @@ func (s stoppingStore) Save(ctx context.Context, cp *checkpoint.Checkpoint) erro
 	if err := s.Checkpointer.Save(ctx, cp); err != nil {
 		return err
 	}
-	if cp.Finished && ((!cp.Committed && s.stop == "after-prepare") || (cp.Committed && s.stop == "after-commit")) {
+	if len(cp.NextNodes) == 0 && ((!cp.Committed && s.stop == "after-prepare") || (cp.Committed && s.stop == "after-commit")) {
 		os.Exit(crashExit)
 	}
 	return nil
@@ -94,18 +94,7 @@ func (s stoppingStore) Save(ctx context.Context, cp *checkpoint.Checkpoint) erro
 
 func shippingFixture(t *testing.T, dir, stop string, noKey bool) (*graph.Graph, checkpoint.Checkpointer, *sql.DB) {
 	t.Helper()
-	open := func(name string) *sql.DB {
-		db, err := sql.Open("sqlite3", filepath.Join(dir, name))
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, db.Close()) })
-		return db
-	}
-	store, err := sqlcp.NewSQLiteCheckpointer(t.Context(), open("workflow.db"))
-	require.NoError(t, err)
-	provider := open("shipping.db")
-	_, err = provider.ExecContext(t.Context(), `CREATE TABLE IF NOT EXISTS attempts (id INTEGER PRIMARY KEY);
-	CREATE TABLE IF NOT EXISTS receipts (id INTEGER PRIMARY KEY, action TEXT UNIQUE, destination TEXT NOT NULL, quantity INTEGER NOT NULL)`)
-	require.NoError(t, err)
+	store, provider := shipmentStores(t, dir)
 
 	order := graph.NewKey[shipment]("shipment")
 	receipt := graph.NewKey[int64]("receipt")
@@ -127,7 +116,7 @@ func shippingFixture(t *testing.T, dir, stop string, noKey bool) (*graph.Graph, 
 		}
 		return graph.Set(receipt, id).End()
 	}, graph.END)
-	g, err := builder.Start("plan").WithCheckpointer(stoppingStore{store, stop}, "order").Build()
+	g, err := builder.Start("plan").WithWorkflow("shipments", 1).WithCheckpointer(stoppingStore{store, stop}, "order").Build()
 	require.NoError(t, err)
 	return g, store, provider
 }
@@ -190,4 +179,22 @@ func TestShipmentBindsPayloadToReceipt(t *testing.T) {
 	var n int
 	require.NoError(t, reopened.QueryRowContext(ctx, "SELECT count(*) FROM receipts").Scan(&n))
 	require.Equal(t, 2, n)
+}
+
+func shipmentStores(t *testing.T, dir string) (checkpoint.Checkpointer, *sql.DB) {
+	t.Helper()
+	open := func(name string) *sql.DB {
+		db, err := sql.Open("sqlite3", filepath.Join(dir, name))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		return db
+	}
+	store, err := sqlcp.NewSQLiteCheckpointer(t.Context(), open("workflow.db"))
+	require.NoError(t, err)
+	provider := open("shipping.db")
+	_, err = provider.ExecContext(t.Context(), `CREATE TABLE IF NOT EXISTS attempts (id INTEGER PRIMARY KEY);
+	CREATE TABLE IF NOT EXISTS receipts (id INTEGER PRIMARY KEY, action TEXT UNIQUE, destination TEXT NOT NULL, quantity INTEGER NOT NULL)`)
+	require.NoError(t, err)
+
+	return store, provider
 }

@@ -2,6 +2,8 @@ package memory
 
 import (
 	"context"
+	"math"
+	"strconv"
 	"testing"
 
 	"github.com/hupe1980/agentmesh/embedding"
@@ -267,5 +269,77 @@ func TestConcurrentSearchAndWrite(t *testing.T) {
 		require.Equal(t, "a", got[0].ID)
 		require.Equal(t, float32(1), got[0].Embedding[0])
 		got[0].Embedding[0] = 0
+	}
+}
+
+func TestFilterScope(t *testing.T) {
+	ctx := t.Context()
+	s := New()
+	for _, f := range []vectorstore.Filter{
+		vectorstore.In("role"), vectorstore.Eq("", true), vectorstore.Eq("level", nil),
+		vectorstore.Eq("level", math.NaN()), vectorstore.Eq("level", []string{"a"}),
+		vectorstore.And(vectorstore.Eq("role", "admin"), vectorstore.Eq("role", "guest")),
+	} {
+		hits, err := s.Search(ctx, []float32{1, 0}, vectorstore.SearchOptions{Filter: f})
+		require.Error(t, err)
+		require.Empty(t, hits)
+	}
+}
+
+func TestMetadataOwnership(t *testing.T) {
+	s := New()
+	nested := map[string]any{"verified": true}
+	doc := vectorstore.Document{ID: "one", Metadata: map[string]any{"data": nested}, Embedding: []float32{1, 0}}
+	require.NoError(t, s.Add(t.Context(), []vectorstore.Document{doc}))
+	nested["verified"] = false
+	for range 2 {
+		out, err := s.Search(t.Context(), doc.Embedding, vectorstore.SearchOptions{})
+		require.NoError(t, err)
+		require.Len(t, out, 1)
+		data := out[0].Metadata["data"].(map[string]any)
+		require.Equal(t, true, data["verified"])
+		data["verified"] = false
+	}
+}
+
+func BenchmarkTopK(b *testing.B) {
+	ctx := b.Context()
+	s := New()
+	docs := make([]vectorstore.Document, 10000)
+	for i := range docs {
+		docs[i] = vectorstore.Document{ID: strconv.Itoa(i), Embedding: []float32{1, float32(i), 2, 3}}
+	}
+	require.NoError(b, s.Add(ctx, docs))
+	opts := vectorstore.SearchOptions{K: 10}
+	query := embedding.Vector{1, 3, 2, 3}
+	b.ReportAllocs()
+	for b.Loop() {
+		if hits, err := s.Search(ctx, query, opts); err != nil || len(hits) != 10 {
+			b.Fatalf("search: %d hits, %v", len(hits), err)
+		}
+	}
+}
+
+func TestTopKReference(t *testing.T) {
+	s := New()
+	docs := make([]vectorstore.Document, 125)
+	var want []string
+	for i := range docs {
+		id := strconv.Itoa(1000 + i)
+		docs[i] = vectorstore.Document{ID: id, Embedding: embedding.Vector{1, float32(i / 5)}, Metadata: vectorstore.Metadata{"even": i%2 == 0}}
+		if i%2 == 0 {
+			want = append(want, id)
+		}
+	}
+	require.NoError(t, s.Add(t.Context(), docs))
+	for _, k := range []int{1, 2, 7, 31, 32, 63, 64, 1000} {
+		for range 4 {
+			hits, err := s.Search(t.Context(), embedding.Vector{1, 0}, vectorstore.SearchOptions{K: k, Filter: vectorstore.Eq("even", true)})
+			require.NoError(t, err)
+			require.Len(t, hits, min(k, len(want)))
+			for i, hit := range hits {
+				require.Equal(t, want[i], hit.ID)
+			}
+		}
 	}
 }

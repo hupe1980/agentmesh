@@ -61,3 +61,31 @@ func TestTextOnly(t *testing.T) {
 	_, _, err := convertMessagesToAnthropic([]message.Message{message.NewHumanMessage(message.Parts{message.FilePart{}})})
 	require.Error(t, err)
 }
+
+func TestStreamMissingStop(t *testing.T) {
+	input := `event: message_start
+data: {"type":"message_start","message":{"role":"assistant","content":[]}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"preview"}}
+
+`
+	decoder := ssestream.NewDecoder(&http.Response{Body: io.NopCloser(strings.NewReader(input))})
+	stream := ssestream.NewStream[anthropic.MessageStreamEventUnion](decoder, nil)
+	events := 0
+	new(Model).streamingGenerate(stream, func(resp *model.Response, err error) bool {
+		events++
+		if events == 1 {
+			require.NoError(t, err)
+			require.True(t, resp.Partial)
+		} else {
+			require.Nil(t, resp)
+			require.ErrorIs(t, err, model.ErrNoResponse)
+		}
+		return true
+	})
+	require.Equal(t, 2, events)
+}

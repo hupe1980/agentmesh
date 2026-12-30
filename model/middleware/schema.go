@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
-	"strings"
+	"slices"
 
 	"github.com/hupe1980/agentmesh/logging"
 	"github.com/hupe1980/agentmesh/message"
@@ -12,17 +12,26 @@ import (
 	"github.com/hupe1980/agentmesh/schema"
 )
 
-// SchemaValidationError is returned when schema validation fails after all retries.
+// SchemaValidationError reports a rejected final answer or a validator error.
+// The summary omits user data. Treat the details and wrapped error as private.
 type SchemaValidationError struct {
 	// Errors contains the validation errors from the last attempt.
 	Errors []schema.ValidationError
 
 	// Attempts is the total number of attempts made.
 	Attempts int
+
+	cause error
 }
+
+// Unwrap exposes failures of the validator itself.
+func (e *SchemaValidationError) Unwrap() error { return e.cause }
 
 // Error implements the error interface.
 func (e *SchemaValidationError) Error() string {
+	if e.cause != nil {
+		return fmt.Sprintf("schema validator failed after %d attempt(s)", e.Attempts)
+	}
 	return fmt.Sprintf("schema validation failed after %d attempt(s): %d error(s)", e.Attempts, len(e.Errors))
 }
 
@@ -35,184 +44,94 @@ func NewSchemaValidationMiddleware() *SchemaValidationMiddleware {
 	return &SchemaValidationMiddleware{}
 }
 
-// Wrap wraps the model executor with schema validation logic.
-//
-//nolint:gocyclo // Validation retry logic with multiple exit paths; refactoring would obscure flow
+// Wrap validates only complete answers. Once a preview escapes, a failed
+// validation ends the stream, even under a warning or ignore policy.
 func (m *SchemaValidationMiddleware) Wrap(next model.Executor) model.Executor {
 	return model.WrapFunc(func(ctx context.Context, req *model.Request) iter.Seq2[*model.Response, error] {
 		return func(yield func(*model.Response, error) bool) {
-			// Pass through if no schema or validation disabled
-			if req.OutputSchema == nil || req.OutputSchema.Validation == nil || !req.OutputSchema.Validation.Enabled {
-				for resp, err := range next.Generate(ctx, req) {
-					if !yield(resp, err) {
-						return
-					}
+			if req == nil || req.OutputSchema == nil || req.OutputSchema.Validation == nil || !req.OutputSchema.Validation.Enabled {
+				a := runAttempt(ctx, next, req, yield)
+				if a.err != nil {
+					yield(nil, a.err)
+				} else if a.final != nil {
+					yield(a.final, nil)
 				}
-
 				return
 			}
-
-			policy := req.OutputSchema.Validation
-			logger := logging.FromContext(ctx)
-
-			// Use custom validator if provided, otherwise create default validator
-			var validator schema.Validator
-			if policy.Validator != nil {
-				validator = policy.Validator
-			} else {
-				validator = schema.NewValidator()
-			}
-
-			currentReq := req
-			var lastErrors []schema.ValidationError
-
-			for attempt := 0; attempt <= policy.MaxRetries; attempt++ {
-				// Collect responses, yielding partials immediately for streaming
-				var partialResponses []*model.Response
-				var finalResponse *model.Response
-				var genErr error
-
-				for resp, err := range next.Generate(ctx, currentReq) {
-					if err != nil {
-						genErr = err
-						break
-					}
-
-					if resp == nil {
-						continue
-					}
-
-					// Yield partial responses immediately for streaming
-					if resp.Partial {
-						partialResponses = append(partialResponses, resp)
-						if !yield(resp, nil) {
-							return
-						}
-						continue
-					}
-
-					finalResponse = resp
-				}
-
-				// Handle generation error
-				if genErr != nil {
-					yield(nil, genErr)
-					return
-				}
-
-				// Should have a final response
-				if finalResponse == nil {
-					yield(nil, fmt.Errorf("no final response from model"))
-					return
-				}
-
-				// Skip validation for tool calls - they don't have schema output
-				if message.HasToolCalls(finalResponse.Message) {
-					yield(finalResponse, nil)
-					return
-				}
-
-				// Validate against schema
-				result, err := validator.Validate(ctx, req.OutputSchema.Schema, finalResponse.Message.String())
-				if err != nil {
-					yield(nil, fmt.Errorf("schema validation error: %w", err))
-					return
-				}
-
-				// Success - yield valid response
-				if result.Valid {
-					yield(finalResponse, nil)
-					return
-				}
-
-				// Failed validation - prepare retry with error feedback
-				lastErrors = result.Errors
-
-				if attempt < policy.MaxRetries {
-					logger.Debug("schema validation failed, retrying",
-						"attempt", attempt+1,
-						"max_retries", policy.MaxRetries,
-						"errors", len(lastErrors),
-					)
-
-					// Build feedback message for the model
-					feedback := buildErrorFeedback(finalResponse.Message.String(), result.Errors)
-
-					// Create new request with error feedback appended
-					currentReq = appendFeedback(currentReq, finalResponse.Message, feedback)
-				} else {
-					// All retries exhausted - handle based on OnFailure policy
-					switch policy.OnFailure {
-					case schema.WarnOnError:
-						logger.Warn("schema validation failed",
-							"errors", len(lastErrors),
-							"attempts", attempt+1,
-						)
-						yield(finalResponse, nil) // Return invalid response with warning
-
-						return
-
-					case schema.IgnoreOnError:
-						yield(finalResponse, nil) // Return invalid response silently
-
-						return
-
-					default: // FailOnError
-						yield(nil, &SchemaValidationError{
-							Errors:   lastErrors,
-							Attempts: attempt + 1,
-						})
-
-						return
-					}
-				}
-			}
+			validateAnswer(ctx, next, req, yield)
 		}
 	})
 }
 
-// buildErrorFeedback creates a helpful message for the model to fix its output.
-func buildErrorFeedback(output string, errors []schema.ValidationError) string {
-	var sb strings.Builder
-
-	sb.WriteString("Your previous response had schema validation errors. Please fix and try again.\n\n")
-	sb.WriteString("Your output:\n```json\n")
-	sb.WriteString(output)
-	sb.WriteString("\n```\n\n")
-	sb.WriteString("Validation errors:\n")
-
-	for _, err := range errors {
-		fmt.Fprintf(&sb, "- Path '%s': %s", err.Path, err.Message)
-
-		if err.Expected != "" {
-			fmt.Fprintf(&sb, " (expected: %s, got: %s)", err.Expected, err.Actual)
-		}
-
-		sb.WriteString("\n")
+func validateAnswer(ctx context.Context, next model.Executor, req *model.Request, yield func(*model.Response, error) bool) {
+	policy := req.OutputSchema.Validation
+	validator := policy.Validator
+	if validator == nil {
+		validator = schema.NewValidator()
 	}
-
-	sb.WriteString("\nPlease provide a corrected JSON response that matches the schema.")
-
-	return sb.String()
+	current := req
+	for retries := 0; ; retries++ {
+		a := runAttempt(ctx, next, current, yield)
+		if a.err != nil {
+			yield(nil, a.err)
+			return
+		}
+		if a.final == nil {
+			return
+		}
+		if message.HasToolCalls(a.final.Message) {
+			// Tool validation is a separate operation before dispatch.
+			yield(a.final, nil)
+			return
+		}
+		result, err := validator.Validate(ctx, req.OutputSchema.Schema, a.final.Message.String())
+		if err := ctx.Err(); err != nil {
+			yield(nil, err)
+			return
+		}
+		if err != nil {
+			yield(nil, &SchemaValidationError{Attempts: retries + 1, cause: err})
+			return
+		}
+		if result == nil {
+			yield(nil, &SchemaValidationError{Attempts: retries + 1, cause: fmt.Errorf("schema validator returned no result")})
+			return
+		}
+		if result.Valid {
+			yield(a.final, nil)
+			return
+		}
+		if !a.visible && retries < policy.MaxRetries {
+			current = withFeedback(req, a.final.Message)
+			continue
+		}
+		failure := &SchemaValidationError{Errors: result.Errors, Attempts: retries + 1}
+		if !a.visible && !req.Stream && advisory(ctx, policy.OnFailure, failure) {
+			yield(a.final, nil)
+			return
+		}
+		yield(nil, failure)
+		return
+	}
 }
 
-// appendFeedback adds the model's response and error feedback to the conversation.
-func appendFeedback(req *model.Request, modelResp message.Message, feedback string) *model.Request {
-	newMessages := make([]message.Message, len(req.Messages)+2)
-	copy(newMessages, req.Messages)
-
-	// Add model's invalid response
-	newMessages[len(req.Messages)] = modelResp
-
-	// Add human feedback with errors
-	newMessages[len(req.Messages)+1] = message.NewHumanMessageFromText(feedback)
-
-	return &model.Request{
-		Messages:     newMessages,
-		OutputSchema: req.OutputSchema,
-		Tools:        req.Tools,
-		Instructions: req.Instructions,
-		Stream:       req.Stream,
-		Metadata:     req.Metadata,
+func advisory(ctx context.Context, action schema.FailureAction, failure *SchemaValidationError) bool {
+	switch action {
+	case schema.WarnOnError:
+		logging.FromContext(ctx).Warn("schema validation failed", "errors", len(failure.Errors), "attempts", failure.Attempts)
+		return true
+	case schema.IgnoreOnError:
+		return true
+	default:
+		return false
 	}
+}
+
+// Include only the previous answer. Keep rejected text in the assistant role
+// and use a fixed correction request so the model cannot write instructions.
+func withFeedback(original *model.Request, answer message.Message) *model.Request {
+	req := *original
+	req.Messages = append(slices.Clip(original.Messages), answer,
+		message.NewHumanMessageFromText("The previous answer failed validation. Return corrected JSON matching the requested schema."))
+	return &req
 }

@@ -21,15 +21,18 @@ const ApprovalsKey = "__approvals__"
 
 // Sentinel errors for graph validation.
 var (
-	ErrStaleApproval      = errors.New("graph: approval does not match the current pause")
-	ErrRunExists          = errors.New("graph: run ID already has a checkpoint")
-	ErrApprovalRejected   = errors.New("graph: approval rejected")
-	ErrCheckpointNotFound = errors.New("graph: checkpoint not found")
-	ErrNoEntryPoint       = errors.New("graph: no entry point defined")
-	ErrNodeNotFound       = errors.New("graph: node not found")
-	ErrDuplicateNode      = errors.New("graph: duplicate node name")
-	ErrDuplicateKey       = errors.New("graph: duplicate key")
-	ErrInvalidTarget      = errors.New("graph: invalid target node")
+	ErrIncompatibleCheckpoint = errors.New("graph: incompatible workflow")
+	ErrInvalidAnswer          = errors.New("graph: answer requires the declared input key of a pending node")
+	ErrInvalidContinuation    = errors.New("graph: continuation requires the current terminal step and new input")
+	ErrStaleApproval          = errors.New("graph: approval does not match the current pause")
+	ErrRunExists              = errors.New("graph: run ID already has a checkpoint")
+	ErrApprovalRejected       = errors.New("graph: approval rejected")
+	ErrCheckpointNotFound     = errors.New("graph: checkpoint not found")
+	ErrNoEntryPoint           = errors.New("graph: no entry point defined")
+	ErrNodeNotFound           = errors.New("graph: node not found")
+	ErrDuplicateNode          = errors.New("graph: duplicate node name")
+	ErrDuplicateKey           = errors.New("graph: duplicate key")
+	ErrInvalidTarget          = errors.New("graph: invalid target node")
 )
 
 // node represents an internal node in the graph.
@@ -57,6 +60,7 @@ type Builder struct {
 	interrupts  []interruptPoint
 
 	// Configuration (set via With* methods)
+	workflow       checkpoint.Workflow
 	checkpointer   checkpoint.Checkpointer
 	runID          string
 	nodeMiddleware []NodeMiddleware // Node-level middleware (wraps each node)
@@ -74,6 +78,7 @@ type Graph struct {
 	entryPoints []string
 	interrupts  []interruptPoint
 
+	workflow       checkpoint.Workflow
 	checkpointer   checkpoint.Checkpointer
 	runID          string
 	nodeMiddleware []NodeMiddleware // Node-level middleware (wraps each node)
@@ -223,7 +228,15 @@ func (b *Builder) InterruptAfter(nodeName string, opts ...InterruptOption) *Buil
 	return b
 }
 
-// WithCheckpointer sets the checkpointer and run ID.
+// WithWorkflow declares the identity required for persistent graphs and
+// external snapshots. Bump revision when saved state, guards or actions
+// cannot be interpreted safely by the new code.
+func (b *Builder) WithWorkflow(name string, revision uint64) *Builder {
+	b.workflow = checkpoint.Workflow{Name: name, Revision: revision}
+	return b
+}
+
+// WithCheckpointer sets the store and default run ID. Also set [Builder.WithWorkflow].
 func (b *Builder) WithCheckpointer(cp checkpoint.Checkpointer, runID string) *Builder {
 	b.checkpointer = cp
 	b.runID = runID
@@ -297,6 +310,9 @@ func WithoutValidation() BuildOption {
 // Build compiles and validates the builder.
 // Returns an executable Graph or an error.
 func (b *Builder) Build(opts ...BuildOption) (*Graph, error) {
+	if err := b.validateRecovery(); err != nil {
+		return nil, err
+	}
 	// Apply build options
 	cfg := &buildConfig{
 		validationOpts: DefaultValidationOptions(),
@@ -305,8 +321,7 @@ func (b *Builder) Build(opts ...BuildOption) (*Graph, error) {
 		opt(cfg)
 	}
 
-	// Use the comprehensive validator
-	if errs := b.Validate(cfg.validationOpts); len(errs) > 0 {
+	if errs := b.validateTopology(cfg.validationOpts); len(errs) > 0 {
 		// Return the first validation error
 		return nil, errs[0]
 	}
@@ -325,6 +340,7 @@ func (b *Builder) Build(opts ...BuildOption) (*Graph, error) {
 		nodes:          maps.Clone(b.nodes),
 		entryPoints:    slices.Clone(b.entryPoints),
 		interrupts:     slices.Clone(b.interrupts),
+		workflow:       b.workflow,
 		checkpointer:   b.checkpointer,
 		runID:          b.runID,
 		nodeMiddleware: slices.Clone(b.nodeMiddleware),
@@ -432,6 +448,7 @@ func (g *Graph) buildExecutorConfig() *ExecutorConfig {
 			KeyRegistry:    registry,
 		},
 		Checkpoint: CheckpointConfig{
+			Workflow:     g.workflow,
 			Checkpointer: g.checkpointer,
 			RunID:        g.runID,
 		},
@@ -464,13 +481,16 @@ type runConfig struct {
 	approvals          map[string]*ApprovalResponse
 	pauseID            string
 	optionErr          error
-	unboundUpdates     bool
+	continuation       *int64
+	answers            map[string]string
+	answered           []string
 	stateUpdates       map[string]any
 	managedValues      *ManagedValueRegistry
 	runID              string
 	maxConcurrency     int
-	maxIterations      int
+	turn               checkpoint.Turn
 	checkpointInterval int
+	committedOnly      bool
 	resuming           bool // true when resuming without new input
 	roots              []string
 	initialStep        int64
@@ -533,13 +553,17 @@ func WithCheckpoint(cp *checkpoint.Checkpoint) ResumeOption {
 }
 
 // WithResumeValue approves a pending input node and writes its answer.
-// Pass the ID of the pause displayed to the reviewer.
+// Declare the key with [WithInputKey]. Pass the ID displayed to the reviewer.
 func WithResumeValue(pauseID, nodeName, key string, value any) ResumeOption {
 	return resumeOnlyOption{fn: func(cfg *runConfig) {
 		cfg.addDecision(pauseID, nodeName, &ApprovalResponse{
 			Decision: ApprovalApproved,
 			Reason:   "Input supplied via WithResumeValue",
 		})
+		if cfg.answers == nil {
+			cfg.answers = make(map[string]string)
+		}
+		cfg.answers[nodeName] = key
 		if cfg.stateUpdates == nil {
 			cfg.stateUpdates = make(map[string]any)
 		}
@@ -574,16 +598,6 @@ func (cfg *runConfig) addDecision(id, node string, response *ApprovalResponse) {
 	decision := *response
 	decision.Annotations = maps.Clone(response.Annotations)
 	cfg.approvals[node] = &decision
-}
-
-// WithStateUpdates applies updates through the registered reducers on an
-// unpaused run. On a completed run, this starts a new turn at the entry points.
-// To answer a pending prompt, use [WithResumeValue].
-func WithStateUpdates(updates map[string]any) ResumeOption {
-	return resumeOnlyOption{fn: func(cfg *runConfig) {
-		cfg.unboundUpdates = true
-		cfg.stateUpdates = maps.Clone(updates)
-	}}
 }
 
 // -----------------------------------------------------------------------------
@@ -641,6 +655,13 @@ func WithManagedValues(values ...ManagedValue) SharedOption {
 	}
 }
 
+// WithCommittedOnly omits transient Scope.Stream output from the iterator.
+// Each successful step still publishes its replies. Check the final error
+// before treating the whole turn as complete.
+func WithCommittedOnly() SharedOption {
+	return func(cfg *runConfig) { cfg.committedOnly = true }
+}
+
 // WithMaxConcurrency sets the maximum number of nodes that can execute in parallel.
 // This option works with both Run and Resume.
 func WithMaxConcurrency(n int) SharedOption {
@@ -649,16 +670,19 @@ func WithMaxConcurrency(n int) SharedOption {
 	}
 }
 
-// WithMaxIterations sets the maximum number of supersteps before stopping.
-// This option works with both Run and Resume.
+// WithMaxIterations lowers the turn's superstep ceiling. Resume cannot
+// replenish spent steps. Use [PregelExecutor.WithMaxSteps] to set a higher
+// ceiling at construction. A nonpositive value is ignored.
 func WithMaxIterations(n int) SharedOption {
 	return func(cfg *runConfig) {
-		cfg.maxIterations = n
+		if n > 0 {
+			cfg.turn.Limit = min(cfg.turn.Limit, n)
+		}
 	}
 }
 
-// WithCheckpointInterval sets how often checkpoints are saved.
-// This option works with both Run and Resume.
+// WithCheckpointInterval sets the regular save interval in graph steps.
+// Reviews, exhausted budgets and completed turns can force an earlier save.
 func WithCheckpointInterval(interval int) SharedOption {
 	return func(cfg *runConfig) {
 		if interval > 0 {

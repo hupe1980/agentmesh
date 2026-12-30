@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
-	"math"
+
 	"slices"
 	"sort"
 	"time"
@@ -18,8 +18,6 @@ import (
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/pregel"
 )
-
-const runIDField = "run_id"
 
 // checkpointRestoreResult contains restored state and pending writes from checkpoint.
 type checkpointRestoreResult struct {
@@ -97,9 +95,13 @@ func restoreCheckpoint(ctx context.Context, cfg CheckpointConfig, run *runConfig
 	if run.resuming && cfg.Checkpointer != nil {
 		saved, err := cfg.Checkpointer.Load(ctx, run.runID)
 		if err != nil {
+			event.Publish(ctx, event.Event{Type: event.EventCheckpointError, Data: map[string]any{"operation": "load"}})
 			return nil, fmt.Errorf("load checkpoint: %w", err)
 		}
 		cp = saved
+		if cp != nil {
+			event.Publish(ctx, event.Event{Type: event.EventCheckpointLoad, Superstep: int(cp.Superstep)})
+		}
 	}
 	result := &checkpointRestoreResult{}
 	result.useCheckpoint(cp)
@@ -177,7 +179,7 @@ func (e *PregelExecutor) WithMaxWorkers(n int) *PregelExecutor {
 	return e
 }
 
-// WithMaxSteps sets the maximum number of execution steps (iterations).
+// WithMaxSteps caps supersteps per turn across all pauses and resumes.
 func (e *PregelExecutor) WithMaxSteps(maxSteps int) *PregelExecutor {
 	if maxSteps > 0 {
 		e.maxSteps = maxSteps
@@ -253,10 +255,7 @@ func buildRuntimeOptions(
 		maxWorkers = runCfg.maxConcurrency
 	}
 
-	maxSteps := e.maxSteps
-	if runCfg.maxIterations > 0 {
-		maxSteps = runCfg.maxIterations
-	}
+	maxSteps := runCfg.remaining(runCfg.initialStep)
 
 	opts := []pregel.RuntimeOption[*ExecutorConfig, Updates]{
 		pregel.WithMaxWorkers[*ExecutorConfig, Updates](maxWorkers),
@@ -305,27 +304,20 @@ func buildRuntimeOptions(
 	return opts
 }
 
-// publishCompletionEvent publishes the graph completion or error event.
-func publishCompletionEvent(ctx context.Context, runID string, runtimeErr error) {
-	if runtimeErr == nil {
-		event.Publish(ctx, event.Event{
-			Type:      event.EventGraphComplete,
-			Timestamp: time.Now(),
-			Data:      map[string]any{runIDField: runID},
-		})
-	} else {
-		event.Publish(ctx, event.Event{
-			Type:      event.EventGraphError,
-			Timestamp: time.Now(),
-			Error:     runtimeErr.Error(),
-			Data:      map[string]any{runIDField: runID},
-		})
+// A review is a control transition. The interrupt was already published
+// after its checkpoint was saved.
+func publishCompletionEvent(ctx context.Context, err error) {
+	switch {
+	case err == nil:
+		event.Publish(ctx, event.Event{Type: event.EventGraphComplete})
+	case !errors.As(err, new(*InterruptError)):
+		event.Publish(ctx, event.Event{Type: event.EventGraphError, Error: "graph execution failed"})
 	}
 }
 
 // initializeBSPState creates and configures the BSP state manager from restore result.
 // Handles managed values rehydration, state validation, pending writes recovery,
-// and state updates from WithStateUpdates (applied via reducers for proper merging).
+// and state updates from Continue (applied via reducers for proper merging).
 func initializeBSPState(
 	ctx context.Context,
 	restoreResult *checkpointRestoreResult,
@@ -352,7 +344,7 @@ func initializeBSPState(
 		bspState.ApplyPendingWrites(validatedWrites)
 	}
 
-	// Apply state updates from WithStateUpdates using reducers for proper merging
+	// Apply input and continuation updates using reducers for proper merging
 	// This enables human-in-the-loop workflows where new input is merged with checkpoint state
 	if len(runCfg.stateUpdates) > 0 {
 		if err := validateUpdates(keyRegistry, runCfg.stateUpdates); err != nil {
@@ -476,7 +468,10 @@ func (e *PregelExecutor) Run(ctx context.Context, cfg *ExecutorConfig, input []m
 	return func(yield func(message.Message, error) bool) {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		run := &runConfig{checkpointInterval: DefaultCheckpointInterval, runID: cfg.Checkpoint.RunID}
+		run := &runConfig{checkpointInterval: DefaultCheckpointInterval, runID: cfg.Checkpoint.RunID, turn: checkpoint.Turn{Limit: e.maxSteps}}
+		if run.turn.Limit <= 0 {
+			run.turn.Limit = DefaultMaxSteps
+		}
 		for _, opt := range opts {
 			opt(run)
 		}
@@ -484,6 +479,7 @@ func (e *PregelExecutor) Run(ctx context.Context, cfg *ExecutorConfig, input []m
 			yield(nil, err)
 			return
 		}
+		ctx = event.WithAttempt(ctx, run.runID)
 		restore, err := restoreCheckpoint(ctx, cfg.Checkpoint, run)
 		if err != nil {
 			yield(nil, err)
@@ -495,6 +491,15 @@ func (e *PregelExecutor) Run(ctx context.Context, cfg *ExecutorConfig, input []m
 		if err := prepareResume(run, restore.saved, cfg); err != nil {
 			yield(nil, err)
 			return
+		}
+		if cp := restore.saved; cp != nil && run.continuation == nil && cp.Committed {
+			if cp.Finished {
+				return
+			}
+			if !cp.PauseAfter && run.remaining(cp.Superstep) == 0 {
+				yield(nil, pregel.ErrMaxIterationsExceeded)
+				return
+			}
 		}
 		state, err := initializeBSPState(ctx, restore, run, cfg.Execution.KeyRegistry)
 		if err != nil {
@@ -521,7 +526,7 @@ func (a *pregelGraphAdapter) stream(ctx context.Context, cancel context.CancelFu
 		defer close(done)
 		defer close(results)
 		err := safego.Run(func() error { return a.execute(ctx, e, cp) })
-		publishCompletionEvent(ctx, a.runCfg.runID, err)
+		publishCompletionEvent(ctx, err)
 		if err != nil {
 			select {
 			case results <- resultItem{err: err}:
@@ -612,39 +617,15 @@ func prepareResume(run *runConfig, cp *checkpoint.Checkpoint, cfg *ExecutorConfi
 	if run.pauseID != "" && run.pauseID != cp.PauseID {
 		return ErrStaleApproval
 	}
-	if !cp.Committed && len(run.stateUpdates) > 0 {
-		return errors.New("graph: finish recovering the prepared step before supplying updates")
-	}
-	if run.unboundUpdates && len(cp.PausedNodes) > 0 {
-		return errors.New("graph: paused input requires WithResumeValue")
+	if err := run.validateAnswers(cp, cfg); err != nil {
+		return err
 	}
 	if err := validateDecisions(run.approvals, cp); err != nil {
 		return err
 	}
+	run.restoreTurn(cp)
 	run.roots = cp.NextNodes
 	return nil
-}
-
-func validatePosition(cp *checkpoint.Checkpoint, cfg *ExecutorConfig) error {
-	if cp.Superstep == math.MaxInt64 && len(cp.NextNodes) > 0 {
-		return pregel.ErrSuperstepExhausted
-	}
-	if cp.Finished && (len(cp.NextNodes) > 0 || len(cp.PausedNodes) > 0) {
-		return errors.New("graph: invalid terminal checkpoint")
-	}
-	for _, group := range [][]string{cp.PausedNodes, cp.NextNodes, cp.CompletedNodes} {
-		seen := make(map[string]bool, len(group))
-		for _, name := range group {
-			if _, ok := cfg.Execution.Nodes[name]; !ok {
-				return fmt.Errorf("%w: saved vertex %q", ErrNodeNotFound, name)
-			}
-			if seen[name] {
-				return fmt.Errorf("graph: duplicate saved vertex %q", name)
-			}
-			seen[name] = true
-		}
-	}
-	return validatePause(cp)
 }
 
 func validateDecisions(approvals map[string]*ApprovalResponse, cp *checkpoint.Checkpoint) error {
@@ -677,11 +658,18 @@ func (a *pregelGraphAdapter) execute(ctx context.Context, e *PregelExecutor, cp 
 		if err := a.continueSnapshot(ctx, cp); err != nil {
 			return err
 		}
-		if (cp.PauseAfter && len(cp.NextNodes) == 0) || (cp.Finished && len(run.stateUpdates) == 0) {
+		if len(cp.NextNodes) == 0 && run.continuation == nil {
 			return nil
 		}
+		// A prepared step or an after-review can settle at the limit.
+		// Never pass zero to Pregel, where it means unlimited execution.
+		if run.remaining(cp.Superstep) == 0 {
+			return pregel.ErrMaxIterationsExceeded
+		}
 	}
-	event.Publish(ctx, event.Event{Type: event.EventGraphStart, Timestamp: time.Now(), Data: map[string]any{runIDField: run.runID, "entry_points": a.RootVertices()}})
+	if cp == nil || run.continuation != nil {
+		event.Publish(ctx, event.Event{Type: event.EventGraphStart, Superstep: int(run.initialStep), Data: map[string]any{"continuation": run.continuation != nil}})
+	}
 	rt, err := pregel.NewRuntime(a, buildRuntimeOptions(e, run, a)...)
 	if err != nil {
 		return err
@@ -695,12 +683,19 @@ func (a *pregelGraphAdapter) execute(ctx context.Context, e *PregelExecutor, cp 
 }
 
 func (a *pregelGraphAdapter) continueSnapshot(ctx context.Context, cp *checkpoint.Checkpoint) error {
+	if a.runCfg.continuation == nil {
+		event.Publish(ctx, event.Event{Type: event.EventResume, Superstep: int(cp.Superstep)})
+	}
 	if cp.ApprovalMetadata != nil {
 		a.lastHistory = cp.ApprovalMetadata.ApprovalHistory
 		a.historyStep = cp.Superstep
 	}
 	for _, name := range cp.PausedNodes {
 		response := a.runCfg.approvals[name]
+		// An answer changes the reviewed state. Never reuse an effect approval from the same submission.
+		if len(a.runCfg.answers) > 0 && a.runCfg.answers[name] == "" {
+			continue
+		}
 		ts := response.Timestamp
 		if ts.IsZero() {
 			ts = time.Now().UTC()
@@ -777,7 +772,7 @@ func (a *pregelGraphAdapter) managedValueDescriptors() []checkpoint.ManagedValue
 // Lock-free: uses buffered channel for thread-safe parallel node execution.
 func (a *pregelGraphAdapter) yieldMessages(messages []message.Message) {
 	for _, msg := range messages {
-		if !a.safeYield(msg, nil) {
+		if !a.safeYield(msg.Clone(), nil) {
 			return
 		}
 	}
@@ -858,6 +853,9 @@ func (v *pregelVertexAdapter) Run(
 	// Create scope with typed streaming capability
 	// Stream function yields partial values directly to output (e.g., LLM chunks, tool progress)
 	streamFn := func(value message.Message) {
+		if v.adapter.runCfg.committedOnly {
+			return
+		}
 		// Publish node stream event for observability
 		event.Publish(ctx, event.Event{
 			Type:      event.EventNodeStream,
@@ -934,18 +932,22 @@ func (a *pregelGraphAdapter) begin(ctx context.Context, step int64, names []stri
 	if err != nil {
 		return err
 	}
-	if len(pending) > 0 {
-		// An answer can activate a sibling guard. Request one fresh review of
-		// the expanded group before any sibling runs.
-		if len(approved) > 0 {
-			for name := range approved {
+	if len(a.runCfg.answers) > 0 {
+		for name := range approved {
+			if _, ok := a.runCfg.answers[name]; ok {
+				a.runCfg.answered = append(a.runCfg.answered, name)
+			} else {
 				pending = append(pending, name)
 			}
-			slices.Sort(pending)
-			a.history = nil
 		}
+		slices.Sort(pending)
+		slices.Sort(a.runCfg.answered)
+	}
+	if len(pending) > 0 {
 		return a.pause(ctx, step-1, a.frontier, pending, false)
 	}
+	a.runCfg.answered = nil
+	a.runCfg.answers = nil
 	return nil
 }
 
@@ -953,7 +955,7 @@ func (a *pregelGraphAdapter) guards(ctx context.Context, guards map[string]*inte
 	var pending []string
 	for _, name := range a.frontier {
 		cfg := guards[name]
-		if cfg == nil || approved[name] != nil {
+		if cfg == nil || approved[name] != nil || slices.Contains(a.runCfg.answered, name) {
 			continue
 		}
 		if cfg.guard != nil {
@@ -979,6 +981,11 @@ func (a *pregelGraphAdapter) pause(ctx context.Context, step int64, next, pendin
 	if err := a.save(ctx, step, next, request, true); err != nil {
 		return err
 	}
+	phase := "before"
+	if after {
+		phase = "after"
+	}
+	event.Publish(ctx, event.Event{Type: event.EventInterrupt, Superstep: int(step), Data: map[string]any{"phase": phase, "pending": len(pending), "durable": a.cfg.Checkpoint.Checkpointer != nil}})
 	return request
 }
 
@@ -989,8 +996,10 @@ func (a *pregelGraphAdapter) save(ctx context.Context, step int64, next []string
 	}
 	cp := a.snapshot(step, next, request, committed)
 	if err := store.Save(ctx, cp); err != nil {
+		event.Publish(ctx, event.Event{Type: event.EventCheckpointError, Superstep: int(step), Data: map[string]any{"operation": "save"}})
 		return fmt.Errorf("save step %d: %w", step, err)
 	}
+	event.Publish(ctx, event.Event{Type: event.EventCheckpointSave, Superstep: int(step), Data: map[string]any{"committed": committed}})
 	if committed {
 		a.lastHistory, a.historyStep = nil, step
 		if cp.ApprovalMetadata != nil {
@@ -1007,12 +1016,27 @@ func (a *pregelGraphAdapter) snapshot(step int64, next []string, request *Interr
 		pending = slices.Clone(request.Pending)
 	}
 	cp := &checkpoint.Checkpoint{
-		RunID: a.runCfg.runID, Superstep: step, Version: uint64(max(step, 0)), State: a.bspState.Snapshot(), Timestamp: time.Now().UTC(),
-		ManagedValues: a.managedValueDescriptors(), Committed: committed, NextNodes: next, PausedNodes: pending,
-		PauseAfter: request != nil && !request.Before, Finished: len(pending) == 0 && len(next) == 0,
+		Workflow:      a.cfg.Checkpoint.Workflow,
+		Turn:          a.runCfg.turn,
+		RunID:         a.runCfg.runID,
+		Superstep:     step,
+		Version:       uint64(max(step, 0)),
+		State:         a.bspState.Snapshot(),
+		Timestamp:     time.Now().UTC(),
+		ManagedValues: a.managedValueDescriptors(),
+		Committed:     committed,
+		NextNodes:     next,
+		PausedNodes:   pending,
+		PauseAfter:    request != nil && !request.Before,
+		Finished:      committed && len(pending) == 0 && len(next) == 0,
 	}
 	if request != nil {
 		cp.PauseID = request.PauseID
+		if request.Before {
+			cp.AnsweredNodes = slices.Clone(a.runCfg.answered)
+		} else {
+			cp.CompletedNodes = slices.Clone(a.frontier)
+		}
 	}
 	if !committed {
 		cp.PendingWrites = a.bspState.PendingWrites()
@@ -1039,7 +1063,8 @@ func (a *pregelGraphAdapter) commit(ctx context.Context, step int64) error {
 	// A review can fail independently of the completed work. Even a node
 	// with no state writes can have performed a non-repeatable action.
 	guarded := slices.ContainsFunc(a.frontier, func(name string) bool { return a.cfg.Interrupt.After[name] != nil })
-	persist := a.cfg.Checkpoint.Checkpointer != nil && (guarded || len(next) == 0 || len(a.history) > 0 || step%int64(a.runCfg.checkpointInterval) == 0)
+	due := step%int64(a.runCfg.checkpointInterval) == 0 || a.runCfg.remaining(step) == 0
+	persist := a.cfg.Checkpoint.Checkpointer != nil && (guarded || len(next) == 0 || len(a.history) > 0 || due)
 	if persist && (guarded || a.bspState.HasPendingWrites()) {
 		if err := a.save(ctx, step, next, nil, false); err != nil {
 			return err
@@ -1051,7 +1076,7 @@ func (a *pregelGraphAdapter) commit(ctx context.Context, step int64) error {
 		return err
 	}
 	if event.BusFromContext(ctx) != nil {
-		event.Publish(ctx, event.Event{Type: event.EventStateUpdate, Superstep: int(step), Timestamp: time.Now(), Data: a.bspState.Snapshot()})
+		event.Publish(ctx, event.Event{Type: event.EventStateUpdate, Superstep: int(step), Timestamp: time.Now(), Data: map[string]any{"keys": a.bspState.committedKeys()}})
 	}
 	for _, name := range a.frontier {
 		a.yieldUpdates(a.slots[name].Updates)

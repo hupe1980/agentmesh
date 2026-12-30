@@ -58,3 +58,14 @@ func TestStreamBoundaries(t *testing.T) {
 	_, err := messages(&model.Request{Messages: []message.Message{message.NewHumanMessage(message.Parts{message.FilePart{}})}})
 	require.Error(t, err)
 }
+
+func TestStreamMissingDone(t *testing.T) {
+	for _, raw := range []string{`{"message":{"content":"preview"}}`, `{"done":`} {
+		err := decodeReply(strings.NewReader(raw), func(resp *model.Response, err error) bool {
+			require.NoError(t, err)
+			require.True(t, resp.Partial)
+			return true
+		})
+		require.ErrorIs(t, err, model.ErrNoResponse)
+	}
+}

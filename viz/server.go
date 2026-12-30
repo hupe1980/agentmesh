@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -251,76 +252,20 @@ func (s *Server) ExecuteGraph(ctx context.Context, graphID string, input any) (s
 				graph.WithRunID(runID),
 			}
 
-			// Consume outputs - use detached context so execution continues after HTTP response
-			for output, err := range runnable.Execute(execCtx, inputMap, runOpts...) {
-				if err != nil {
-					// Update status in event store
-					_ = s.eventStore.UpdateRunStatus(runID, StatusFailed)
-
-					// Get updated run info
-					run, _ := s.eventStore.GetRun(runID)
-
-					// Broadcast failure with run_status type (expected by UI)
-					s.wsHub.BroadcastMessage(Message{
-						Type:  "run_status",
-						RunID: runID,
-						Data: map[string]any{
-							actionRun: run,
-						},
-					})
-
-					// Also broadcast as lifecycle event for compatibility
-					s.wsHub.BroadcastMessage(Message{
-						Type:  messageLifecycle,
-						RunID: runID,
-						Data: map[string]any{
-							fieldStatus: "failed",
-							"error":     err.Error(),
-						},
-					})
-					return err
+			for _, err := range runnable.Execute(execCtx, inputMap, runOpts...) {
+				if err == nil {
+					continue
 				}
-				_ = output // Output can be processed or logged here
+				if errors.As(err, new(*graph.InterruptError)) {
+					s.finishAttempt(runID, StatusPaused)
+					return nil
+				}
+				return err
 			}
-
-			// Update status in event store
-			_ = s.eventStore.UpdateRunStatus(runID, StatusCompleted)
-
-			// Get updated run info
-			run, _ := s.eventStore.GetRun(runID)
-
-			// Broadcast completion with run_status type (expected by UI)
-			s.wsHub.BroadcastMessage(Message{
-				Type:  "run_status",
-				RunID: runID,
-				Data: map[string]any{
-					actionRun: run,
-				},
-			})
-
-			// Also broadcast as lifecycle event for compatibility
-			s.wsHub.BroadcastMessage(Message{
-				Type:  messageLifecycle,
-				RunID: runID,
-				Data: map[string]any{
-					fieldStatus: statusCompleted,
-				},
-			})
-
+			s.finishAttempt(runID, StatusCompleted)
 			return nil
 		},
-		func(err error) {
-			// Handle panics and errors
-			_ = s.eventStore.UpdateRunStatus(runID, StatusFailed)
-			s.wsHub.BroadcastMessage(Message{
-				Type:  messageLifecycle,
-				RunID: runID,
-				Data: map[string]any{
-					fieldStatus: "failed",
-					"error":     err.Error(),
-				},
-			})
-		},
+		func(error) { s.finishAttempt(runID, StatusFailed) },
 	)
 
 	return runID, nil
@@ -411,4 +356,16 @@ func sameOrigin(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) finishAttempt(runID string, status RunStatus) {
+	if s.eventStore.UpdateRunStatus(runID, status) != nil {
+		return
+	}
+	run, err := s.eventStore.GetRun(runID)
+	if err != nil {
+		return
+	}
+	s.wsHub.BroadcastMessage(Message{Type: "run_status", RunID: runID, Data: map[string]any{actionRun: run}})
+	s.wsHub.BroadcastMessage(Message{Type: messageLifecycle, RunID: runID, Data: map[string]any{fieldStatus: status}})
 }

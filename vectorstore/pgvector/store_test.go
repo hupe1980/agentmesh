@@ -211,8 +211,8 @@ func TestNewFromPool_AutoCreateTable(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, store)
 
-	// Should have called: extension, create table, create index
-	assert.GreaterOrEqual(t, len(execCalls), 2)
+	require.Len(t, execCalls, 2)
+	require.Contains(t, execCalls[1], "CREATE TABLE")
 }
 
 func TestStore_Add(t *testing.T) {
@@ -343,7 +343,7 @@ func TestStore_Delete(t *testing.T) {
 
 	assert.Contains(t, capturedSQL, "DELETE FROM")
 	assert.Contains(t, capturedSQL, "documents")
-	assert.Len(t, capturedArgs, 2)
+	assert.Equal(t, []any{"", []string{"doc1", "doc2"}}, capturedArgs)
 }
 
 func TestStore_Delete_EmptyIDs(t *testing.T) {
@@ -594,70 +594,23 @@ func TestStore_Close(t *testing.T) {
 	assert.True(t, closeCalled)
 }
 
-func TestTableName(t *testing.T) {
-	pool := &mockPool{
-		ExecFunc: func(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
-			return pgconn.CommandTag{}, nil
-		},
+func TestTableIdentifiers(t *testing.T) {
+	for _, name := range []string{"", strings.Repeat("x", 64), "a\x00b", "\xff"} {
+		_, err := NewFromPool(t.Context(), nil, WithTableName(name))
+		require.Error(t, err)
 	}
-
-	store, err := NewFromPool(context.Background(), pool, WithTableName("mydata"))
+	var query string
+	pool := &mockPool{ExecFunc: func(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+		query = sql
+		return pgconn.CommandTag{}, nil
+	}}
+	s, err := NewFromPool(t.Context(), pool, WithDimensions(2), WithTableName(`a-b"c`))
 	require.NoError(t, err)
-
-	tests := []struct {
-		namespace string
-		expected  string
-	}{
-		{"", "mydata"},
-		{"ns1", "mydata_ns1"},
-		{"production", "mydata_production"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.namespace, func(t *testing.T) {
-			result := store.tableName(tt.namespace)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-func TestSanitizeIdentifier(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected string
-	}{
-		{"documents", "documents"},
-		{"my_table", "my_table"},
-		{"Table123", "Table123"},
-		{"drop table; --", "droptable"},
-		{"table-name", "tablename"},
-		{"", ""},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			result := sanitizeIdentifier(tt.input)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-func TestMetricToOpClass(t *testing.T) {
-	tests := []struct {
-		metric   embedding.Metric
-		expected string
-	}{
-		{embedding.Cosine, "vector_cosine_ops"},
-		{embedding.Euclidean, "vector_l2_ops"},
-		{embedding.DotProduct, "vector_ip_ops"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.expected, func(t *testing.T) {
-			result := metricToOpClass(tt.metric)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
+	require.Contains(t, query, `"a-b""c"`)
+	require.Contains(t, query, "PRIMARY KEY (namespace, id)")
+	require.Error(t, s.DeleteIndex(t.Context(), ""))
+	_, err = s.Search(t.Context(), nil, vectorstore.SearchOptions{Filter: vectorstore.In("x")})
+	require.ErrorIs(t, err, vectorstore.ErrInvalidFilter)
 }
 
 func TestMetricToOperator(t *testing.T) {

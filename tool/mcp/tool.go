@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -15,6 +16,8 @@ import (
 type ToolOptions struct {
 	// NamePrefix is prepended to the tool name, separated by an underscore.
 	NamePrefix string
+	// Headers select the same session and authority used for discovery.
+	Headers map[string]string
 }
 
 // mcpToolImpl is an implementation of tool.Tool that proxies calls to an MCP tool.
@@ -28,10 +31,14 @@ type mcpToolImpl struct {
 // NewTool returns a tool.Tool that proxies function calls to a Model Context Protocol
 // server using the provided MCP tool declaration and a SessionManager.
 func NewTool(mcpToolDef *mcp.Tool, sessionManager *SessionManager, optFns ...func(*ToolOptions)) (tool.Tool, error) {
+	if mcpToolDef == nil || sessionManager == nil {
+		return nil, fmt.Errorf("mcp: tool and session manager are required")
+	}
 	opts := ToolOptions{}
 	for _, fn := range optFns {
 		fn(&opts)
 	}
+	opts.Headers = maps.Clone(opts.Headers)
 
 	parameters, err := schemaToMap(mcpToolDef.InputSchema)
 	if err != nil {
@@ -81,35 +88,37 @@ func (t *mcpToolImpl) RawTool() *mcp.Tool {
 }
 
 // Call obtains (or reuses) an MCP ClientSession from the SessionManager and
-// invokes the remote tool with the supplied arguments. Results are returned as
-// structured content from the MCP server.
-//
-// Errors from session creation or the MCP invocation are propagated unchanged.
+// invokes the remote tool with the supplied arguments. A server-declared
+// failure or request for further input stops normal success handling.
 func (t *mcpToolImpl) Call(ctx context.Context, args string) (any, error) {
-	session, err := t.sessionManager.CreateSession(ctx, nil)
+	args = strings.TrimSpace(args)
+	if !json.Valid([]byte(args)) || args[0] != '{' {
+		return nil, fmt.Errorf("mcp: expected an argument object")
+	}
+	session, err := t.sessionManager.CreateSession(ctx, t.opts.Headers)
 	if err != nil {
 		return nil, err
 	}
 
-	var arguments any
-	if strings.TrimSpace(args) != "" {
-		var parsed any
-		if err := json.Unmarshal([]byte(args), &parsed); err != nil {
-			return nil, fmt.Errorf("mcp: decode tool arguments: %w", err)
-		}
-		arguments = parsed
-	}
-
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      t.mcpTool.Name,
-		Arguments: arguments,
+		Arguments: json.RawMessage(args),
 	})
 
 	if err != nil {
 		return nil, err
 	}
 
-	return res.StructuredContent, nil
+	if res.IsError {
+		return nil, fmt.Errorf("mcp: tool %q reported failure", t.Name())
+	}
+	if res.NeedsInput() {
+		return nil, fmt.Errorf("mcp: tool %q requires further input", t.Name())
+	}
+	if res.StructuredContent != nil {
+		return res.StructuredContent, nil
+	}
+	return res.Content, nil
 }
 
 // schemaToMap normalizes the various schema representations supported by the MCP SDK

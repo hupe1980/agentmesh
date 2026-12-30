@@ -26,7 +26,7 @@ func TestNewModelNodeFunc_NilModel(t *testing.T) {
 func TestNewToolNodeFunc_NoExecutorOrToolset(t *testing.T) {
 	_, err := NewToolNodeFunc()
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "either Executor or Toolset must be provided")
+	assert.Contains(t, err.Error(), "exactly one Executor or Toolset must be provided")
 }
 
 func TestNewModelNodeFunc_ValidModel(t *testing.T) {
@@ -68,13 +68,16 @@ func TestNew_WithTools(t *testing.T) {
 	require.NotNil(t, compiled)
 }
 
-func TestNew_NilToolsIgnored(t *testing.T) {
+func TestReActRejectsInvalidRegistration(t *testing.T) {
 	mdl := testutil.NewModelBuilder().Build()
-
-	compiled, err := NewReAct(mdl, WithTools(nil, nil))
-
-	require.NoError(t, err)
-	require.NotNil(t, compiled)
+	first := testutil.NewToolBuilder("ship").Build()
+	for _, opt := range []ReActOption{
+		WithTools(nil), WithTools((*testutil.MockTool)(nil)), WithTools(first, first), WithToolset(nil), WithToolset((*tool.StaticToolset)(nil)),
+	} {
+		g, err := NewReAct(mdl, opt)
+		require.Error(t, err)
+		require.Nil(t, g)
+	}
 }
 
 func TestNew_ModelSupportsTools(t *testing.T) {
@@ -158,7 +161,7 @@ func TestAgent_UnregisteredTool(t *testing.T) {
 	mdl := testutil.NewModelBuilder().
 		WithToolCalls(message.ToolCall{
 			ID:   "call_1",
-			Name: "unknown_tool",
+			Name: "unknown_tool", Arguments: "{}",
 		}).
 		Build()
 
@@ -178,7 +181,7 @@ func TestAgent_UnregisteredTool(t *testing.T) {
 
 func TestAgent_ToolExecutionError(t *testing.T) {
 	mdl := testutil.NewModelBuilder().
-		WithToolCalls(message.ToolCall{ID: "call_1", Name: "failing_tool"}).
+		WithToolCalls(message.ToolCall{ID: "call_1", Name: "failing_tool", Arguments: "{}"}).
 		Build()
 
 	failingTool := testutil.NewToolBuilder("failing_tool").
@@ -219,7 +222,7 @@ func TestAgent_ConditionalRouting(t *testing.T) {
 			aiMsg := message.NewAIMessageFromText("")
 
 			aiMsg.ToolCalls = []message.ToolCall{
-				{ID: "1", Name: "test_tool"},
+				{ID: "1", Name: "test_tool", Arguments: "{}"},
 			}
 			return aiMsg, nil
 		}),
@@ -284,8 +287,8 @@ func TestAgent_MultipleToolCalls(t *testing.T) {
 			aiMsg := message.NewAIMessageFromText("")
 
 			aiMsg.ToolCalls = []message.ToolCall{
-				{ID: "1", Name: "tool_a"},
-				{ID: "2", Name: "tool_b"},
+				{ID: "1", Name: "tool_a", Arguments: "{}"},
+				{ID: "2", Name: "tool_b", Arguments: "{}"},
 			}
 			return aiMsg, nil
 		}),

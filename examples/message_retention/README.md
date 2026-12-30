@@ -4,7 +4,7 @@ A list key named `transcript` collects four lines across several nodes. The exam
 its own string list alongside the graph’s built-in messages. A long-running workflow
 needs an explicit retention policy.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/message_retention

@@ -17,10 +17,10 @@ const (
 	// FailOnError returns an error (default).
 	FailOnError FailureAction = "fail"
 
-	// WarnOnError logs a warning but returns the invalid output.
+	// WarnOnError logs a warning and returns a rejected nonstreaming answer.
 	WarnOnError FailureAction = "warn"
 
-	// IgnoreOnError silently returns the invalid output.
+	// IgnoreOnError silently returns a rejected nonstreaming answer.
 	IgnoreOnError FailureAction = "ignore"
 )
 
@@ -29,10 +29,12 @@ type ValidationPolicy struct {
 	// Enabled activates post-generation validation.
 	Enabled bool
 
-	// MaxRetries is the number of retry attempts with error feedback (0 = no retries, strict mode).
+	// MaxRetries bounds correction attempts before the first visible preview.
+	// Zero or a negative value disables retries.
 	MaxRetries int
 
-	// OnFailure determines behavior when validation fails after all retries.
+	// OnFailure applies after exhausting retries on nonstreaming requests.
+	// A streaming request or any visible preview forces failure on rejection.
 	OnFailure FailureAction
 
 	// Validator is the custom validator to use. If nil, the DefaultValidator is used.
@@ -54,7 +56,8 @@ func ValidationWithRetry(maxRetries int) ValidationPolicy {
 	return ValidationPolicy{Enabled: true, MaxRetries: maxRetries, OnFailure: FailOnError}
 }
 
-// ValidationWarnOnly returns a policy that logs warnings but doesn't fail.
+// ValidationWarnOnly allows invalid nonstreaming answers with a warning.
+// Streaming requests and any visible previews still require a valid answer.
 func ValidationWarnOnly() ValidationPolicy {
 	return ValidationPolicy{Enabled: true, MaxRetries: 0, OnFailure: WarnOnError}
 }

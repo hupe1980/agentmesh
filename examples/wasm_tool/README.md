@@ -4,7 +4,7 @@ The Go host loads `calculator.wasm` and calls it with valid expressions and inva
 input. Check for 4, 53, 25 and a guest error. Set `OPENAI_API_KEY` to also let a model
 call the same tool. The direct calls run offline.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/wasm_tool

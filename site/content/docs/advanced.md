@@ -18,7 +18,7 @@ branch can activate the join when it finishes.
 
 Map parent input to the child, run it to completion, then map its last output
 back into a declared parent key. Pass a successor to `graph.Subgraph` when the
-parent must continue. See [subgraph](https://github.com/hupe1980/agentmesh/blob/v0.1.0/examples/subgraph/main.go).
+parent must continue. See [subgraph](https://github.com/hupe1980/agentmesh/blob/v0.2.0/examples/subgraph/main.go).
 
 ## Review and effects
 

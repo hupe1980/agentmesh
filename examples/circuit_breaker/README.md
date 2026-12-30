@@ -3,7 +3,7 @@
 The tool fails on purpose. Look for the first open-circuit error and watch the call
 counter stop increasing. The cooldown introduces a deliberate wait before another trial.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/circuit_breaker

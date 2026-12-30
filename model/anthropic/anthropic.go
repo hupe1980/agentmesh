@@ -270,7 +270,12 @@ func (m *Model) streamingGenerate(stream *ssestream.Stream[anthropic.MessageStre
 				}
 			}
 		case anthropic.MessageStopEvent:
-			yield(completeResponse(&reply))
+			switch reply.StopReason {
+			case anthropic.StopReasonEndTurn, anthropic.StopReasonStopSequence, anthropic.StopReasonToolUse:
+				yield(completeResponse(&reply))
+			default:
+				yield(nil, fmt.Errorf("anthropic: incomplete stream (stop reason %q): %w", reply.StopReason, model.ErrNoResponse))
+			}
 			return
 		}
 	}
@@ -278,7 +283,7 @@ func (m *Model) streamingGenerate(stream *ssestream.Stream[anthropic.MessageStre
 		yield(nil, err)
 		return
 	}
-	yield(nil, fmt.Errorf("anthropic: stream ended before message_stop"))
+	yield(nil, fmt.Errorf("anthropic: stream ended before message_stop: %w", model.ErrNoResponse))
 }
 
 // Helper functions

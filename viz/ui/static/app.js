@@ -147,7 +147,7 @@ class VizApp {
             return await response.json();
         } catch (error) {
             console.error('API Error:', error);
-            this.showToast(`API Error: ${error.message}`, 'error');
+            this.showToast(`API Error: ${this.escapeHtml(error.message)}`, 'error');
             throw error;
         }
     }
@@ -165,8 +165,8 @@ class VizApp {
     async loadRunDetails(runID) {
         try {
             const [run, eventsData] = await Promise.all([
-                this.fetchAPI(`/api/runs/${runID}`),
-                this.fetchAPI(`/api/runs/${runID}/events`)
+                this.fetchAPI(`/api/runs/${encodeURIComponent(runID)}`),
+                this.fetchAPI(`/api/runs/${encodeURIComponent(runID)}/events`)
             ]);
             
             this.currentRunID = runID;
@@ -188,7 +188,7 @@ class VizApp {
     
     async loadAnalytics(runID) {
         try {
-            const analytics = await this.fetchAPI(`/api/runs/${runID}/analytics`);
+            const analytics = await this.fetchAPI(`/api/runs/${encodeURIComponent(runID)}/analytics`);
             this.renderAnalytics(analytics);
         } catch (error) {
             // Analytics may not be available yet for running/recent runs
@@ -211,7 +211,7 @@ class VizApp {
     async loadState(runID) {
         try {
             // Load checkpoints list
-            const checkpoints = await this.fetchAPI(`/api/runs/${runID}/checkpoints`);
+            const checkpoints = await this.fetchAPI(`/api/runs/${encodeURIComponent(runID)}/checkpoints`);
             this.renderStateCheckpoints(checkpoints);
             
             // Load current state
@@ -234,16 +234,16 @@ class VizApp {
             if (checkpointID === 'current') {
                 // Try to get current state first
                 try {
-                    state = await this.fetchAPI(`/api/runs/${runID}/state`);
+                    state = await this.fetchAPI(`/api/runs/${encodeURIComponent(runID)}/state`);
                 } catch (stateError) {
                     // If state endpoint fails (404), try to get latest checkpoint instead
                     if (stateError.message.includes('404')) {
                         try {
-                            const checkpoints = await this.fetchAPI(`/api/runs/${runID}/checkpoints`);
+                            const checkpoints = await this.fetchAPI(`/api/runs/${encodeURIComponent(runID)}/checkpoints`);
                             if (checkpoints && checkpoints.length > 0) {
                                 // Get the latest checkpoint
                                 const latest = checkpoints[checkpoints.length - 1];
-                                state = await this.fetchAPI(`/api/runs/${runID}/checkpoint/${latest.superstep}`);
+                                state = await this.fetchAPI(`/api/runs/${encodeURIComponent(runID)}/checkpoint/${latest.superstep}`);
                             } else {
                                 stateContent.textContent = 'No checkpoints available for this run';
                                 return;
@@ -257,7 +257,7 @@ class VizApp {
                 }
             } else {
                 // Load specific checkpoint
-                state = await this.fetchAPI(`/api/runs/${runID}/checkpoint/${checkpointID}`);
+                state = await this.fetchAPI(`/api/runs/${encodeURIComponent(runID)}/checkpoint/${encodeURIComponent(checkpointID)}`);
             }
             
             if (state && Object.keys(state).length > 0) {
@@ -273,7 +273,7 @@ class VizApp {
             if (stateContent) {
                 stateContent.textContent = error.message.includes('404') 
                     ? 'No state available for this run'
-                    : `Error loading state: ${error.message}`;
+                    : `Error loading state: ${this.escapeHtml(error.message)}`;
             }
         }
     }
@@ -300,7 +300,7 @@ class VizApp {
         }
         
         try {
-            const data = await this.fetchAPI(`/api/graphs/${graphID}/mermaid`);
+            const data = await this.fetchAPI(`/api/graphs/${encodeURIComponent(graphID)}/mermaid`);
             const mermaidCode = data.mermaid || '';
             
             const container = document.getElementById('graph-container');
@@ -333,7 +333,7 @@ class VizApp {
                 console.error('Mermaid rendering error:', mermaidError);
                 // Fallback: try with plain mermaid div
                 try {
-                    container.innerHTML = `<div class="mermaid">${mermaidCode}</div>`;
+                    container.innerHTML = `<div class="mermaid">${this.escapeHtml(mermaidCode)}</div>`;
                     await mermaid.run({ nodes: document.querySelectorAll('#graph-container .mermaid') });
                     console.log('Mermaid rendered with fallback method');
                 } catch (fallbackError) {
@@ -341,7 +341,7 @@ class VizApp {
                     container.innerHTML = `
                         <div class="graph-placeholder">
                             <p>❌ Mermaid rendering failed</p>
-                            <p class="text-muted error">${mermaidError.message || 'Unknown error'}</p>
+                            <p class="text-muted error">${this.escapeHtml(mermaidError.message || 'Unknown error')}</p>
                             <details>
                                 <summary>View raw diagram code</summary>
                                 <pre class="mermaid-code">${this.escapeHtml(mermaidCode)}</pre>
@@ -355,7 +355,7 @@ class VizApp {
             document.getElementById('graph-container').innerHTML = `
                 <div class="graph-placeholder">
                     <p>Failed to load graph</p>
-                    <p class="text-muted">${error.message}</p>
+                    <p class="text-muted">${this.escapeHtml(error.message)}</p>
                 </div>
             `;
         }
@@ -376,7 +376,7 @@ class VizApp {
         try {
             this.showToast('Starting graph execution...', 'info');
             
-            const response = await this.fetchAPI(`/api/graphs/${graphID}/run`, {
+            const response = await this.fetchAPI(`/api/graphs/${encodeURIComponent(graphID)}/run`, {
                 method: 'POST',
                 body: JSON.stringify(input)
             });
@@ -415,20 +415,22 @@ class VizApp {
         }
         
         container.innerHTML = runs.map(run => `
-            <div class="run-item ${run.id === this.currentRunID ? 'active' : ''}" 
-                 data-run-id="${run.id}" 
-                 onclick="app.selectRun('${run.id}')">
+            <button type="button" class="run-item ${run.id === this.currentRunID ? 'active' : ''}"
+                    data-run-id="${this.escapeHtml(run.id)}">
                 <div class="run-item-header">
-                    <div class="run-item-id">${this.truncateID(run.id)}</div>
-                    <span class="badge ${run.status}">${run.status}</span>
+                    <div class="run-item-id">${this.escapeHtml(this.truncateID(run.id))}</div>
+                    <span class="badge ${this.escapeHtml(run.status)}">${this.escapeHtml(run.status)}</span>
                 </div>
                 <div class="run-item-meta">
                     ${this.formatTime(run.start_time)}
                 </div>
-            </div>
+            </button>
         `).join('');
+        container.querySelectorAll('[data-run-id]').forEach(button => {
+            button.addEventListener('click', () => this.selectRun(button.dataset.runId));
+        });
     }
-    
+
     renderRunDetails(run) {
         document.getElementById('no-run-selected').classList.add('hidden');
         document.getElementById('run-viewer').classList.remove('hidden');
@@ -437,7 +439,7 @@ class VizApp {
         document.getElementById('detail-graph-id').textContent = run.graph_id || 'N/A';
         
         const statusBadge = document.getElementById('detail-status');
-        statusBadge.innerHTML = `<span class="badge ${run.status}">${run.status}</span>`;
+        statusBadge.innerHTML = `<span class="badge ${this.escapeHtml(run.status)}">${this.escapeHtml(run.status)}</span>`;
         
         document.getElementById('detail-start-time').textContent = this.formatTime(run.start_time);
         
@@ -451,8 +453,14 @@ class VizApp {
         document.getElementById('detail-duration').textContent = this.formatDuration(duration);
         document.getElementById('detail-event-count').textContent = run.events ? run.events.length : 0;
         
-        // Update controls based on status
-        this.updateControlButtons(run.status);
+        const review = run.status === 'paused' && run.review;
+        if (review) {
+            statusBadge.append(review.durable ? ' Awaiting host review' : ' Interrupted without a checkpoint');
+        }
+        if (run.truncated) {
+            document.getElementById('detail-event-count').append(' retained · earlier events unavailable');
+        }
+        this.updateControlButtons(run.status, review);
     }
     
     renderEvents(events) {
@@ -475,14 +483,14 @@ class VizApp {
         });
         
         container.innerHTML = filteredEvents.map(event => `
-            <div class="event-card ${event.type}" data-event-type="${event.type}">
+            <div class="event-card ${this.escapeHtml(event.type)}" data-event-type="${this.escapeHtml(event.type)}">
                 <div class="event-icon">${this.getEventIcon(event.type)}</div>
                 <div class="event-content">
                     <div class="event-header">
-                        <span class="event-type">${this.formatEventType(event.type)}</span>
+                        <span class="event-type">${this.escapeHtml(this.formatEventType(event.type))}</span>
                         <span class="event-time">${this.formatTime(event.timestamp)}</span>
                     </div>
-                    ${event.node ? `<div class="event-node">Node: ${event.node}</div>` : ''}
+                    ${event.node ? `<div class="event-node">Node: ${this.escapeHtml(event.node)}</div>` : ''}
                     ${this.renderEventDetails(event)}
                 </div>
             </div>
@@ -497,6 +505,11 @@ class VizApp {
         const details = [];
         
         if (event.payload) {
+            const metadata = event.payload.metadata;
+            if (event.type === 'interrupt' && metadata) {
+                details.push(`${metadata.pending} pending · ${metadata.phase} execution`);
+                details.push(metadata.durable ? 'Checkpoint saved' : 'No checkpoint');
+            }
             if (event.payload.model_name) {
                 details.push(`Model: ${event.payload.model_name}`);
             }
@@ -516,7 +529,7 @@ class VizApp {
         }
         
         return details.length > 0 
-            ? `<div class="event-details">${details.join(' • ')}</div>`
+            ? `<div class="event-details">${this.escapeHtml(details.join(' • '))}</div>`
             : '';
     }
     
@@ -553,7 +566,7 @@ class VizApp {
             .sort((a, b) => b[1] - a[1])
             .map(([model, cost]) => `
                 <div class="cost-item">
-                    <span class="item-label">${model}</span>
+                    <span class="item-label">${this.escapeHtml(model)}</span>
                     <span class="item-value">$${cost.toFixed(4)}</span>
                 </div>
             `).join('');
@@ -575,7 +588,7 @@ class VizApp {
             .map(([node, metrics]) => `
                 <div class="performance-item">
                     <div>
-                        <div class="item-label">${node}</div>
+                        <div class="item-label">${this.escapeHtml(node)}</div>
                         <div class="text-muted" style="font-size: 11px;">
                             ${metrics.execution_count} execution(s)
                         </div>
@@ -598,12 +611,12 @@ class VizApp {
         const items = analytics.bottlenecks.map(bottleneck => `
             <div class="bottleneck-item">
                 <div>
-                    <div class="item-label">${bottleneck.node_id}</div>
+                    <div class="item-label">${this.escapeHtml(bottleneck.node_id)}</div>
                     <div class="text-muted" style="font-size: 11px;">
-                        ${bottleneck.type} • ${bottleneck.impact}
+                        ${this.escapeHtml(bottleneck.type)} • ${this.escapeHtml(bottleneck.impact)}
                     </div>
                     <div class="text-muted" style="font-size: 11px; margin-top: 4px;">
-                        ${bottleneck.description}
+                        ${this.escapeHtml(bottleneck.description)}
                     </div>
                 </div>
             </div>
@@ -646,17 +659,20 @@ class VizApp {
         container.innerHTML = tests.map(test => `
             <div class="test-card">
                 <div class="test-card-header">
-                    <span class="test-name">${test.name}</span>
-                    <span class="test-status ${test.status}">${test.status}</span>
+                    <span class="test-name">${this.escapeHtml(test.name)}</span>
+                    <span class="test-status ${this.escapeHtml(test.status)}">${this.escapeHtml(test.status)}</span>
                 </div>
                 <div class="text-muted" style="margin-bottom: 12px;">
-                    ${test.description || 'No description'}
+                    ${this.escapeHtml(test.description || 'No description')}
                 </div>
-                <button class="btn btn-primary btn-sm" onclick="app.runTest('${test.id}')">
+                <button class="btn btn-primary btn-sm" data-test-id="${this.escapeHtml(test.id)}">
                     <span class="icon">▶️</span> Run Test
                 </button>
             </div>
         `).join('');
+        container.querySelectorAll('[data-test-id]').forEach(button => {
+            button.addEventListener('click', () => this.runTest(button.dataset.testId));
+        });
     }
     
     // Event Handlers
@@ -683,11 +699,11 @@ class VizApp {
         }
         
         // Update the specific run in the list without full reload
-        const runElement = document.querySelector(`[data-run-id="${run.id}"]`);
+        const runElement = document.querySelector(`[data-run-id="${CSS.escape(run.id)}"]`);
         if (runElement) {
             const badge = runElement.querySelector('.badge');
             if (badge) {
-                badge.className = `badge ${run.status}`;
+                badge.className = `badge ${this.escapeHtml(run.status)}`;
                 badge.textContent = run.status;
             }
         }
@@ -706,21 +722,21 @@ class VizApp {
         });
     }
     
-    updateControlButtons(status) {
+    updateControlButtons(status, review) {
         const pauseBtn = document.getElementById('btn-pause');
         const resumeBtn = document.getElementById('btn-resume');
         const stopBtn = document.getElementById('btn-stop');
         
         pauseBtn.disabled = status !== 'running';
-        resumeBtn.disabled = status !== 'paused';
-        stopBtn.disabled = status === 'completed' || status === 'failed';
+        resumeBtn.disabled = !!review || status !== 'paused';
+        stopBtn.disabled = !!review || status === 'completed' || status === 'failed';
     }
     
     async controlRun(action) {
         if (!this.currentRunID) return;
         
         try {
-            await this.fetchAPI(`/api/runs/${this.currentRunID}/control`, {
+            await this.fetchAPI(`/api/runs/${encodeURIComponent(this.currentRunID)}/control`, {
                 method: 'POST',
                 body: JSON.stringify({ action })
             });
@@ -733,7 +749,7 @@ class VizApp {
     
     async runTest(testID) {
         try {
-            await this.fetchAPI(`/api/tests/${testID}/run`, {
+            await this.fetchAPI(`/api/tests/${encodeURIComponent(testID)}/run`, {
                 method: 'POST'
             });
             
@@ -928,7 +944,7 @@ class VizApp {
     escapeHtml(text) {
         const div = document.createElement('div');
         div.textContent = text;
-        return div.innerHTML;
+        return div.innerHTML.replaceAll('"', '&quot;').replaceAll("'", '&#39;');
     }
     
     showToast(message, type = 'info') {
@@ -937,7 +953,7 @@ class VizApp {
         toast.className = `toast ${type}`;
         toast.innerHTML = `
             <div class="icon">${this.getToastIcon(type)}</div>
-            <div>${message}</div>
+            <div>${this.escapeHtml(message)}</div>
         `;
         
         container.appendChild(toast);

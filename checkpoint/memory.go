@@ -42,7 +42,7 @@ func WithSigning(key []byte) InMemoryCheckpointerOption {
 // Example:
 //
 //	checkpointer := checkpoint.NewInMemoryCheckpointer()
-//	builder.WithCheckpointer(checkpointer, "test-run")
+//	builder.WithWorkflow("test", 1).WithCheckpointer(checkpointer, "test-run")
 //
 // With signing enabled:
 //

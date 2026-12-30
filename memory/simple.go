@@ -2,70 +2,86 @@ package memory
 
 import (
 	"context"
-	"errors"
+	"slices"
 	"sort"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/hupe1980/agentmesh/internal/validate"
 	"github.com/hupe1980/agentmesh/message"
 )
 
 // SimpleMemory implements basic FIFO message storage without semantic search.
 // It's useful for simple conversation history without embedding overhead.
 type SimpleMemory struct {
-	store   map[string][]*MessageEntry
+	store   map[string][]entry
 	maxSize int // Maximum messages per session (0 = unlimited)
 	mu      sync.RWMutex
+}
+
+type entry struct {
+	msg       message.Message
+	kind      message.Type
+	timestamp time.Time
+	metadata  map[string]any
 }
 
 // NewSimpleMemory creates a new simple memory store.
 // maxSize limits the number of messages per session (0 for unlimited).
 func NewSimpleMemory(maxSize int) *SimpleMemory {
 	return &SimpleMemory{
-		store:   make(map[string][]*MessageEntry),
+		store:   make(map[string][]entry),
 		maxSize: maxSize,
 	}
 }
 
 // Store persists messages without embeddings.
 func (sm *SimpleMemory) Store(ctx context.Context, sessionID string, messages []message.Message) error {
-	if err := ctx.Err(); err != nil {
+	if err := checkSession(ctx, sessionID); err != nil {
 		return err
 	}
 	if len(messages) == 0 {
 		return nil
 	}
 
-	entries := make([]*MessageEntry, len(messages))
+	for _, msg := range messages {
+		if err := validate.NotNil(msg, "message"); err != nil {
+			return err
+		}
+	}
+	if sm.maxSize > 0 && len(messages) > sm.maxSize {
+		messages = messages[len(messages)-sm.maxSize:]
+	}
+	entries := make([]entry, len(messages))
 	now := time.Now()
 	for i, msg := range messages {
-		if msg == nil {
-			return errors.New("nil message")
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		meta := make(map[string]string)
-		for k, v := range message.ToSerializable(msg).Metadata {
-			if str, ok := v.(string); ok {
-				meta[k] = str
-			}
-		}
-		entries[i] = &MessageEntry{
-			ID:        uuid.New().String(),
-			SessionID: sessionID,
-			Message:   msg.Clone(),
-			Timestamp: now,
-			Metadata:  meta,
+		owned := msg.Clone()
+		entries[i] = entry{
+			msg:       owned,
+			kind:      owned.Type(),
+			timestamp: now,
+			metadata:  message.ToSerializable(owned).Metadata,
 		}
 	}
 
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if sm.store[sessionID] == nil || len(entries) == sm.maxSize {
+		sm.store[sessionID] = entries
+		return nil
+	}
 	sm.store[sessionID] = append(sm.store[sessionID], entries...)
 
 	// Apply size limit (FIFO)
 	if sm.maxSize > 0 && len(sm.store[sessionID]) > sm.maxSize {
 		excess := len(sm.store[sessionID]) - sm.maxSize
+		clear(sm.store[sessionID][:excess])
 		sm.store[sessionID] = sm.store[sessionID][excess:]
 	}
 
@@ -74,42 +90,48 @@ func (sm *SimpleMemory) Store(ctx context.Context, sessionID string, messages []
 
 // Recall retrieves messages based on filters (without semantic search).
 func (sm *SimpleMemory) Recall(ctx context.Context, sessionID string, filter RecallFilter) ([]message.Message, error) {
-	if err := ctx.Err(); err != nil {
+	if err := checkSession(ctx, sessionID); err != nil {
 		return nil, err
 	}
 	filter.Normalize()
 
 	sm.mu.RLock()
-	entries, exists := sm.store[sessionID]
-	sm.mu.RUnlock()
-
-	if !exists || len(entries) == 0 {
-		return nil, nil
-	}
+	entries := sm.store[sessionID]
 
 	// Filter entries
 	results := make([]message.Message, 0, min(filter.K, len(entries)))
 	for i := len(entries) - 1; i >= 0 && len(results) < filter.K; i-- {
-		entry := entries[i]
+		if err := ctx.Err(); err != nil {
+			sm.mu.RUnlock()
+			return nil, err
+		}
+		item := &entries[i]
 		// Apply type filter
-		if len(filter.Types) > 0 && !containsType(filter.Types, entry.Message.Type()) {
+		if len(filter.Types) > 0 && !slices.Contains(filter.Types, item.kind) {
 			continue
 		}
 
 		// Apply time filters
-		if filter.After != nil && entry.Timestamp.Before(*filter.After) {
+		if filter.After != nil && item.timestamp.Before(*filter.After) {
 			continue
 		}
-		if filter.Before != nil && entry.Timestamp.After(*filter.Before) {
+		if filter.Before != nil && item.timestamp.After(*filter.Before) {
 			continue
 		}
 
 		// Apply metadata filters
-		if len(filter.Metadata) > 0 && !matchesMetadata(entry.Metadata, filter.Metadata) {
+		if len(filter.Metadata) > 0 && !matchesMetadata(item.metadata, filter.Metadata) {
 			continue
 		}
 
-		results = append(results, entry.Message.Clone())
+		results = append(results, item.msg)
+	}
+	sm.mu.RUnlock()
+	for i, m := range results {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		results[i] = m.Clone()
 	}
 	return results, nil
 }
@@ -117,8 +139,11 @@ func (sm *SimpleMemory) Recall(ctx context.Context, sessionID string, filter Rec
 // Clear removes all messages for a session.
 func (sm *SimpleMemory) Clear(ctx context.Context, sessionID string) error {
 	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if err := checkSession(ctx, sessionID); err != nil {
+		return err
+	}
 	delete(sm.store, sessionID)
-	sm.mu.Unlock()
 	return nil
 }
 
@@ -126,6 +151,9 @@ func (sm *SimpleMemory) Clear(ctx context.Context, sessionID string) error {
 func (sm *SimpleMemory) Sessions(ctx context.Context) ([]string, error) {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	sessions := make([]string, 0, len(sm.store))
 	for sessionID := range sm.store {
@@ -135,7 +163,7 @@ func (sm *SimpleMemory) Sessions(ctx context.Context) ([]string, error) {
 	return sessions, nil
 }
 
-func matchesMetadata(meta, filter map[string]string) bool {
+func matchesMetadata(meta map[string]any, filter map[string]string) bool {
 	for key, value := range filter {
 		if v, ok := meta[key]; !ok || v != value {
 			return false

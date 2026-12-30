@@ -53,7 +53,7 @@ func main() {
 	g.InterruptBefore("approve")
 
 	// Configure checkpointer for resume support
-	g.WithCheckpointer(checkpointer, runID)
+	g.WithWorkflow("human-approval", 1).WithCheckpointer(checkpointer, runID)
 
 	compiled, err := g.Build()
 	if err != nil {

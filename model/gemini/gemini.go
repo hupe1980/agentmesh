@@ -1,18 +1,18 @@
 package gemini
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/hupe1980/agentmesh/model/internal/content"
 	"iter"
 	"runtime"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/hupe1980/agentmesh/internal/validate"
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/model"
+	"github.com/hupe1980/agentmesh/model/internal/content"
 	"github.com/hupe1980/agentmesh/tool"
 	"google.golang.org/genai"
 )
@@ -269,8 +269,6 @@ func (m *Model) Generate(ctx context.Context, req *model.Request) iter.Seq2[*mod
 }
 
 // streamGenerate handles streaming responses from Gemini API
-//
-//nolint:gocyclo // Streaming requires handling many response types
 func (m *Model) streamGenerate(
 	ctx context.Context,
 	contents *[]*genai.Content,
@@ -319,52 +317,26 @@ func (m *Model) streamGenerate(
 				}
 			}
 
-			if part.FunctionCall != nil {
-				// Accumulate tool calls for final message
-				// Marshal args to JSON string
-				argsJSON := "{}"
-				if part.FunctionCall.Args != nil {
-					if b, err := json.Marshal(part.FunctionCall.Args); err == nil {
-						argsJSON = string(b)
-					}
+			if fn := part.FunctionCall; fn != nil {
+				call, err := toolCall(fn)
+				if err != nil {
+					yield(nil, err)
+					return
 				}
-				toolCalls = append(toolCalls, message.ToolCall{
-					ID:        cmp.Or(part.FunctionCall.ID, part.FunctionCall.Name),
-					Name:      part.FunctionCall.Name,
-					Type:      "function",
-					Arguments: argsJSON,
-				})
+				toolCalls = append(toolCalls, call)
 			}
 		}
 	}
 
-	// Send final message with accumulated content
-	finalText := strings.TrimSpace(textBuilder.String())
-	var parts message.Parts
-	if finalText != "" {
-		parts = message.Parts{message.NewTextPart(finalText)}
-	}
-
-	aiMessage := message.NewAIMessage(parts)
-	if len(toolCalls) > 0 {
-		aiMessage.ToolCalls = toolCalls
-	}
-
-	if len(aiMessage.Parts()) == 0 && len(aiMessage.ToolCalls) == 0 {
-		yield(nil, ErrNoContent)
+	if err := ctx.Err(); err != nil {
+		yield(nil, err)
 		return
 	}
-
-	// Build final response
-	response := &model.Response{
-		Message:      aiMessage,
-		FinishReason: finishReason,
-		Partial:      false, // Final complete response
-		// Note: Gemini 2.0 Flash with thinking mode would populate Reasoning here
-		// Note: Usage information and logprobs not available in streaming mode
+	if finishReason != string(genai.FinishReasonStop) {
+		yield(nil, fmt.Errorf("gemini: stream ended without STOP (%q): %w", finishReason, model.ErrNoResponse))
+		return
 	}
-
-	yield(response, nil)
+	yield(finalResponse(textBuilder.String(), toolCalls, finishReason))
 }
 
 // blockingGenerate handles non-streaming responses from Gemini API
@@ -409,48 +381,63 @@ func (m *Model) blockingGenerate(
 			textParts = append(textParts, part.Text)
 		}
 
-		if part.FunctionCall != nil {
-			// Marshal args to JSON string
-			argsJSON := "{}"
-			if part.FunctionCall.Args != nil {
-				if b, err := json.Marshal(part.FunctionCall.Args); err == nil {
-					argsJSON = string(b)
-				}
+		if fn := part.FunctionCall; fn != nil {
+			call, err := toolCall(fn)
+			if err != nil {
+				yield(nil, err)
+				return
 			}
-			toolCalls = append(toolCalls, message.ToolCall{
-				ID:        cmp.Or(part.FunctionCall.ID, part.FunctionCall.Name),
-				Name:      part.FunctionCall.Name,
-				Type:      "function",
-				Arguments: argsJSON,
-			})
+			toolCalls = append(toolCalls, call)
 		}
 	}
 
-	// Build message
+	yield(finalResponse(strings.Join(textParts, ""), toolCalls, finishReason))
+}
+
+func finalResponse(text string, calls []message.ToolCall, reason string) (*model.Response, error) {
 	var parts message.Parts
-	finalText := strings.TrimSpace(strings.Join(textParts, ""))
-	if finalText != "" {
-		parts = message.Parts{message.NewTextPart(finalText)}
+	if text = strings.TrimSpace(text); text != "" {
+		parts = message.Parts{message.NewTextPart(text)}
 	}
-
-	aiMessage := message.NewAIMessage(parts)
-	if len(toolCalls) > 0 {
-		aiMessage.ToolCalls = toolCalls
+	if len(parts) == 0 && len(calls) == 0 {
+		return nil, ErrNoContent
 	}
-
-	if len(aiMessage.Parts()) == 0 && len(aiMessage.ToolCalls) == 0 {
-		yield(nil, ErrNoContent)
-		return
+	if len(calls) > 0 && reason != string(genai.FinishReasonStop) {
+		return nil, fmt.Errorf("gemini: incomplete tool request: %w", model.ErrNoResponse)
 	}
+	return &model.Response{Message: assistantMessage(parts, calls), FinishReason: reason}, nil
+}
 
-	// Build response
-	response := &model.Response{
-		Message:      aiMessage,
-		FinishReason: finishReason,
-		Partial:      false,
+func toolCall(fn *genai.FunctionCall) (message.ToolCall, error) {
+	args := "{}"
+	if fn.Args != nil {
+		data, err := json.Marshal(fn.Args)
+		if err != nil {
+			return message.ToolCall{}, fmt.Errorf("gemini: encode arguments for %q: %w", fn.Name, err)
+		}
+		args = string(data)
 	}
+	return message.ToolCall{ID: fn.ID, Name: fn.Name, Type: "function", Arguments: args}, nil
+}
 
-	yield(response, nil)
+// A provider may omit IDs for repeated calls to the same function. Remember
+// which IDs are local across checkpoints so replay preserves the wire form.
+const localCallPrefix = "gemini.localCall."
+
+func assistantMessage(parts message.Parts, calls []message.ToolCall) *message.AIMessage {
+	var local map[string]any
+	for i := range calls {
+		if calls[i].ID == "" {
+			if local == nil {
+				local = make(map[string]any)
+			}
+			calls[i].ID = uuid.NewString()
+			local[localCallPrefix+calls[i].ID] = true
+		}
+	}
+	msg := message.NewAIMessage(parts, message.WithMetadata(local))
+	msg.ToolCalls = calls
+	return msg
 }
 
 // buildConfig creates the Gemini generation config with tools and settings
@@ -523,6 +510,33 @@ func normalizeTools(tools []tool.Tool) []tool.Tool {
 	return append([]tool.Tool(nil), dedup...)
 }
 
+func modelParts(m *message.AIMessage, text string, calls map[string]*genai.FunctionCall) ([]*genai.Part, error) {
+	parts := make([]*genai.Part, 0, len(m.ToolCalls)+1)
+	if text != "" {
+		parts = append(parts, &genai.Part{Text: text})
+	}
+	if len(m.ToolCalls) == 0 {
+		return parts, nil
+	}
+	local := message.ToSerializable(m).Metadata
+	for _, tc := range m.ToolCalls {
+		var args map[string]any
+		d := json.NewDecoder(strings.NewReader(tc.Arguments))
+		d.UseNumber()
+		if !json.Valid([]byte(tc.Arguments)) || d.Decode(&args) != nil || args == nil {
+			return nil, fmt.Errorf("gemini: expected object arguments for %q", tc.Name)
+		}
+		fn := &genai.FunctionCall{Name: tc.Name, Args: args}
+		if local[localCallPrefix+tc.ID] != true {
+			fn.ID = tc.ID
+		}
+		calls[tc.ID] = fn
+		parts = append(parts, &genai.Part{FunctionCall: fn})
+	}
+
+	return parts, nil
+}
+
 func convertMessagesToGemini(msgs []message.Message) ([]*genai.Content, string, error) {
 	var contents []*genai.Content
 	var system []string
@@ -538,23 +552,9 @@ func convertMessagesToGemini(msgs []message.Message) ([]*genai.Content, string, 
 		case *message.HumanMessage:
 			contents = append(contents, &genai.Content{Role: roleUser, Parts: []*genai.Part{{Text: text}}})
 		case *message.AIMessage:
-			var parts []*genai.Part
-			if text != "" {
-				parts = append(parts, &genai.Part{Text: text})
-			}
-			for _, tc := range m.ToolCalls {
-				var args map[string]any
-				d := json.NewDecoder(strings.NewReader(tc.Arguments))
-				d.UseNumber()
-				if !json.Valid([]byte(tc.Arguments)) || d.Decode(&args) != nil || args == nil {
-					return nil, "", fmt.Errorf("gemini: expected object arguments for %q", tc.Name)
-				}
-				fn := &genai.FunctionCall{Name: tc.Name, Args: args}
-				if tc.ID != tc.Name {
-					fn.ID = tc.ID
-				}
-				calls[tc.ID] = fn
-				parts = append(parts, &genai.Part{FunctionCall: fn})
+			parts, err := modelParts(m, text, calls)
+			if err != nil {
+				return nil, "", err
 			}
 			if len(parts) > 0 {
 				contents = append(contents, &genai.Content{Role: "model", Parts: parts})
@@ -565,7 +565,13 @@ func convertMessagesToGemini(msgs []message.Message) ([]*genai.Content, string, 
 				return nil, "", fmt.Errorf("gemini: unknown tool call %q", m.ToolCallID)
 			}
 			response := &genai.FunctionResponse{ID: fn.ID, Name: fn.Name, Response: map[string]any{"result": text}}
-			contents = append(contents, &genai.Content{Role: roleUser, Parts: []*genai.Part{{FunctionResponse: response}}})
+			// Keep parallel function results together in the same user turn.
+			if len(contents) == 0 || contents[len(contents)-1].Parts[0].FunctionResponse == nil {
+				contents = append(contents, &genai.Content{Role: roleUser})
+			}
+			last := contents[len(contents)-1]
+			last.Parts = append(last.Parts, &genai.Part{FunctionResponse: response})
+			delete(calls, m.ToolCallID)
 		default:
 			return nil, "", fmt.Errorf("gemini: unsupported message %T", msg)
 		}

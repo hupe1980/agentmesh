@@ -3,6 +3,8 @@ package s3vectors
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -120,8 +122,8 @@ func TestStore_Add(t *testing.T) {
 	assert.Equal(t, "test-bucket", aws.ToString(capturedInput.VectorBucketName))
 	assert.Equal(t, "test-index", aws.ToString(capturedInput.IndexName))
 	assert.Len(t, capturedInput.Vectors, 2)
-	assert.Equal(t, "doc1", aws.ToString(capturedInput.Vectors[0].Key))
-	assert.Equal(t, "doc2", aws.ToString(capturedInput.Vectors[1].Key))
+	assert.Equal(t, "am1.doc1", aws.ToString(capturedInput.Vectors[0].Key))
+	assert.Equal(t, "am1.doc2", aws.ToString(capturedInput.Vectors[1].Key))
 }
 
 func TestStore_Add_EmptyDocs(t *testing.T) {
@@ -195,10 +197,9 @@ func TestStore_Search(t *testing.T) {
 			return &s3vectors.QueryVectorsOutput{
 				Vectors: []types.QueryOutputVector{
 					{
-						Key:      aws.String("doc1"),
+						Key:      aws.String("am1.doc1"),
+						Metadata: toDocumentInterface(map[string]any{"agentmeshScope": "am1"}),
 						Distance: &distance,
-						// Note: document.NewLazyDocument doesn't support UnmarshalSmithyDocument properly in tests
-						// So we test without metadata here; metadata parsing is tested via integration tests
 					},
 				},
 			}, nil
@@ -213,6 +214,13 @@ func TestStore_Search(t *testing.T) {
 	assert.Len(t, results, 1)
 	assert.Equal(t, "doc1", results[0].ID)
 	assert.InDelta(t, 0.9, results[0].Score, 0.001) // 1.0 - 0.1 = 0.9
+	distance = 3
+	euclidean := New(client, "test-bucket", "test-index", WithMetric(embedding.Euclidean))
+	results, err = euclidean.Search(t.Context(), []float32{1, 2}, vectorstore.SearchOptions{K: 5})
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Equal(t, .25, results[0].Score)
+	require.ErrorIs(t, store.CreateIndex(t.Context(), "x", 2, embedding.DotProduct), errors.ErrUnsupported)
 }
 
 func TestStore_Search_WithMinScore(t *testing.T) {
@@ -223,8 +231,8 @@ func TestStore_Search_WithMinScore(t *testing.T) {
 		queryVectorsFunc: func(ctx context.Context, params *s3vectors.QueryVectorsInput, optFns ...func(*s3vectors.Options)) (*s3vectors.QueryVectorsOutput, error) {
 			return &s3vectors.QueryVectorsOutput{
 				Vectors: []types.QueryOutputVector{
-					{Key: aws.String("doc1"), Distance: &lowDistance},
-					{Key: aws.String("doc2"), Distance: &highDistance},
+					{Key: aws.String("am1.doc1"), Metadata: toDocumentInterface(map[string]any{"agentmeshScope": "am1"}), Distance: &lowDistance},
+					{Key: aws.String("am1.doc2"), Metadata: toDocumentInterface(map[string]any{"agentmeshScope": "am1"}), Distance: &highDistance},
 				},
 			}, nil
 		},
@@ -294,7 +302,7 @@ func TestStore_Delete(t *testing.T) {
 
 	assert.Equal(t, "test-bucket", aws.ToString(capturedInput.VectorBucketName))
 	assert.Equal(t, "test-index", aws.ToString(capturedInput.IndexName))
-	assert.Equal(t, []string{"doc1", "doc2"}, capturedInput.Keys)
+	assert.Equal(t, []string{"am1.doc1", "am1.doc2"}, capturedInput.Keys)
 }
 
 func TestStore_Delete_EmptyIDs(t *testing.T) {
@@ -461,11 +469,74 @@ func TestToS3VectorsMetric(t *testing.T) {
 	}{
 		{embedding.Cosine, types.DistanceMetricCosine},
 		{embedding.Euclidean, types.DistanceMetricEuclidean},
-		{embedding.DotProduct, types.DistanceMetricCosine},
+		{embedding.DotProduct, ""},
 	}
 
 	for _, tt := range tests {
 		result := toS3VectorsMetric(tt.input)
 		assert.Equal(t, tt.expected, result)
 	}
+}
+
+func TestRemoteScope(t *testing.T) {
+	var writes, deletes []string
+	var saved types.PutInputVector
+	client := &mockClient{
+		putVectorsFunc: func(_ context.Context, p *s3vectors.PutVectorsInput, _ ...func(*s3vectors.Options)) (*s3vectors.PutVectorsOutput, error) {
+			saved = p.Vectors[0]
+			writes = append(writes, *saved.Key)
+			return &s3vectors.PutVectorsOutput{}, nil
+		},
+		queryVectorsFunc: func(_ context.Context, p *s3vectors.QueryVectorsInput, _ ...func(*s3vectors.Options)) (*s3vectors.QueryVectorsOutput, error) {
+			raw, err := p.Filter.MarshalSmithyDocument()
+			require.NoError(t, err)
+			scope, _, ok := strings.Cut(*saved.Key, ".")
+			require.True(t, ok)
+			require.JSONEq(t, fmt.Sprintf(`{"$and":[{"agentmeshScope":{"$eq":%q}},{"m_kind":{"$in":["a","b"]}}]}`, scope), string(raw))
+			return &s3vectors.QueryVectorsOutput{Vectors: []types.QueryOutputVector{{Key: saved.Key, Metadata: saved.Metadata, Distance: aws.Float32(.25)}}}, nil
+		},
+		deleteVectorsFunc: func(_ context.Context, p *s3vectors.DeleteVectorsInput, _ ...func(*s3vectors.Options)) (*s3vectors.DeleteVectorsOutput, error) {
+			deletes = append(deletes, p.Keys[0])
+			return &s3vectors.DeleteVectorsOutput{}, nil
+		},
+	}
+	s := New(client, "bucket", "index")
+	for _, n := range []string{"", "ns"} {
+		doc := vectorstore.Document{ID: "id", Content: "text", Embedding: []float32{1, 2}, Metadata: vectorstore.Metadata{"kind": "a", "agentmeshScope": "untrusted"}}
+		require.NoError(t, s.Add(t.Context(), []vectorstore.Document{doc}, func(o *vectorstore.AddOptions) { o.Namespace = n }))
+		hits, err := s.Search(t.Context(), doc.Embedding, vectorstore.SearchOptions{Namespace: n, Filter: vectorstore.In("kind", "a", "b")})
+		require.NoError(t, err)
+		require.Len(t, hits, 1)
+		require.Equal(t, doc.ID, hits[0].ID)
+		require.Equal(t, doc.Content, hits[0].Content)
+		require.Equal(t, doc.Metadata, hits[0].Metadata)
+		require.NoError(t, s.Delete(t.Context(), []string{"id"}, n))
+	}
+	require.Equal(t, writes, deletes)
+	require.NotEqual(t, writes[0], writes[1])
+}
+
+func TestRemoteMismatchedScope(t *testing.T) {
+	for _, got := range []types.QueryOutputVector{
+		{Key: aws.String("id")},
+		{Key: aws.String("am1.id"), Metadata: toDocumentInterface(map[string]any{"agentmeshScope": "am161"})},
+		{Key: aws.String("am161.id"), Metadata: toDocumentInterface(map[string]any{"agentmeshScope": "am1"})},
+	} {
+		got.Distance = aws.Float32(0)
+		client := &mockClient{queryVectorsFunc: func(context.Context, *s3vectors.QueryVectorsInput, ...func(*s3vectors.Options)) (*s3vectors.QueryVectorsOutput, error) {
+			return &s3vectors.QueryVectorsOutput{Vectors: []types.QueryOutputVector{got}}, nil
+		}}
+		hits, err := New(client, "bucket", "index").Search(t.Context(), []float32{1, 2}, vectorstore.SearchOptions{})
+		require.Error(t, err)
+		require.Empty(t, hits)
+	}
+}
+
+func TestRemoteFilter(t *testing.T) {
+	s := New(nil, "bucket", "index")
+	_, err := s.Search(t.Context(), []float32{1, 2}, vectorstore.SearchOptions{Filter: vectorstore.In("kind")})
+	require.ErrorIs(t, err, vectorstore.ErrInvalidFilter)
+	_, err = s.Search(t.Context(), []float32{1, 2}, vectorstore.SearchOptions{IncludeEmbeddings: true})
+	require.ErrorIs(t, err, errors.ErrUnsupported)
+	require.ErrorIs(t, s.Add(t.Context(), []vectorstore.Document{{ID: "id"}}, func(o *vectorstore.AddOptions) { o.Upsert = false }), errors.ErrUnsupported)
 }

@@ -1,6 +1,7 @@
 package checkpoint
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -32,4 +33,17 @@ func TestPendingWritesStructure(t *testing.T) {
 	assert.Equal(t, "output", chkpt.PendingWrites[0].Channel)
 	assert.Equal(t, "pending_value", chkpt.PendingWrites[0].Value)
 	assert.Equal(t, now, chkpt.PendingWrites[0].Timestamp)
+}
+
+func TestCheckpointFormat(t *testing.T) {
+	source := Checkpoint{Workflow: Workflow{Name: "orders", Revision: 4}, RunID: "job", Superstep: 7, AnsweredNodes: []string{"ask"}}
+	data, err := json.Marshal(source)
+	assert.NoError(t, err)
+	var decoded Checkpoint
+	assert.NoError(t, json.Unmarshal(data, &decoded))
+	assert.Equal(t, source, decoded)
+	for _, legacy := range []string{`{}`, `{"format":1}`, `{"format":3}`} {
+		assert.ErrorContains(t, json.Unmarshal([]byte(legacy), &decoded), "unsupported checkpoint format")
+		assert.Equal(t, source, decoded)
+	}
 }

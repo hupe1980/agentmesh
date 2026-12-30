@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/hupe1980/agentmesh/internal/validate"
 	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/internal/validate"
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/model"
 	modelmw "github.com/hupe1980/agentmesh/model/middleware"
@@ -15,6 +15,7 @@ import (
 
 // ModelNodeConfig holds configuration for creating a model node function.
 type ModelNodeConfig struct {
+	review       *ToolReview
 	Name         string                      // Executor name for identification
 	Middleware   []model.Middleware          // Model middleware chain
 	Instructions *Instructions               // Dynamic instructions (supports templates and providers)
@@ -187,8 +188,7 @@ func NewModelNodeFunc(mdl model.Model, opts ...ModelNodeOption) (graph.NodeFunc,
 		executor = model.Chain(executor, cfg.Middleware...)
 	}
 
-	// Auto-add schema validation middleware if policy is enabled
-	// Runs last (closest to model) so it validates final output
+	// Wrap the chain so every schema correction also runs caller middleware.
 	if cfg.OutputSchema != nil && cfg.OutputSchema.Validation != nil && cfg.OutputSchema.Validation.Enabled {
 		executor = model.Chain(executor, modelmw.NewSchemaValidationMiddleware())
 	}
@@ -206,6 +206,10 @@ func NewModelNodeFunc(mdl model.Model, opts ...ModelNodeOption) (graph.NodeFunc,
 			tools = cfg.Tools
 		}
 
+		registry, err := tool.Registry(tools)
+		if err != nil {
+			return graph.Fail(err)
+		}
 		// Resolve base instructions if configured
 		var instructions string
 		if cfg.Instructions != nil {
@@ -268,7 +272,7 @@ func NewModelNodeFunc(mdl model.Model, opts ...ModelNodeOption) (graph.NodeFunc,
 		}
 
 		if finalResp == nil {
-			return graph.Fail(fmt.Errorf("no response from model"))
+			return graph.Fail(model.ErrNoResponse)
 		}
 
 		// A structured answer ends this turn. Never dispatch sibling actions.
@@ -277,7 +281,15 @@ func NewModelNodeFunc(mdl model.Model, opts ...ModelNodeOption) (graph.NodeFunc,
 			return graph.Fail(err)
 		}
 		if message.HasToolCalls(answer) {
-			return graph.Reply(answer).To(cfg.ToolTarget)
+			cmd := graph.Reply(answer)
+			if cfg.review != nil {
+				proposal, err := cfg.review.proposal(ctx, convertToolCalls(answer.(*message.AIMessage).ToolCalls), registry)
+				if err != nil {
+					return graph.Fail(err)
+				}
+				cmd.With(graph.SetValue(proposalKey, proposal))
+			}
+			return cmd.To(cfg.ToolTarget)
 		}
 
 		// Route to configured next target (default: END)

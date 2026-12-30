@@ -2,40 +2,37 @@ package qdrant
 
 import (
 	"context"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"github.com/hupe1980/agentmesh/vectorstore/internal/remote"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/hupe1980/agentmesh/internal/safeconv"
 	"github.com/hupe1980/agentmesh/embedding"
+	"github.com/hupe1980/agentmesh/internal/safeconv"
 	"github.com/hupe1980/agentmesh/vectorstore"
 	"github.com/qdrant/go-client/qdrant"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-const (
-	// defaultCollectionInitTimeout is the timeout for collection initialization operations.
-	// This includes creating collections and ensuring they exist during store setup.
-	// 10 seconds provides sufficient time for typical collection creation operations
-	// while failing fast enough to detect connectivity issues.
-	defaultCollectionInitTimeout = 10 * time.Second
-)
+const defaultCollectionInitTimeout = 10 * time.Second
 
 // Ensure Store implements the interfaces.
 var (
-	_ vectorstore.VectorStore  = (*Store)(nil)
-	_ vectorstore.Indexer      = (*Store)(nil)
-	_ vectorstore.TextSearcher = (*Store)(nil)
+	_ vectorstore.VectorStore = (*Store)(nil)
+	_ vectorstore.Indexer     = (*Store)(nil)
 )
 
 // PointsClient defines the interface for Qdrant points operations.
 type PointsClient interface {
 	Upsert(ctx context.Context, in *qdrant.UpsertPoints, opts ...grpc.CallOption) (*qdrant.PointsOperationResponse, error)
-	Search(ctx context.Context, in *qdrant.SearchPoints, opts ...grpc.CallOption) (*qdrant.SearchResponse, error)
 	Query(ctx context.Context, in *qdrant.QueryPoints, opts ...grpc.CallOption) (*qdrant.QueryResponse, error)
 	Delete(ctx context.Context, in *qdrant.DeletePoints, opts ...grpc.CallOption) (*qdrant.PointsOperationResponse, error)
-	CreateFieldIndex(ctx context.Context, in *qdrant.CreateFieldIndexCollection, opts ...grpc.CallOption) (*qdrant.PointsOperationResponse, error)
 }
 
 // CollectionsClient defines the interface for Qdrant collections operations.
@@ -104,7 +101,7 @@ type Store struct {
 }
 
 // New creates a new Qdrant vector store.
-// conn is the gRPC connection (can be nil if Close won't be called).
+// conn is the gRPC connection (may be nil for injected clients).
 // pointsClient and collectionsClient are the gRPC clients for Qdrant operations.
 // Use qdrant.NewPointsClient(conn) and qdrant.NewCollectionsClient(conn) to create them,
 // or pass mock implementations for testing.
@@ -181,25 +178,18 @@ func (s *Store) ensureCollection(ctx context.Context, name string, dims int, met
 		return nil // Collection exists
 	}
 
-	// Create collection
-	distance := toQdrantDistance(metric)
-	_, err = s.collections.Create(ctx, &qdrant.CreateCollection{
-		CollectionName: name,
-		VectorsConfig: &qdrant.VectorsConfig{
-			Config: &qdrant.VectorsConfig_Params{
-				Params: &qdrant.VectorParams{
-					Size:     safeconv.IntToUint64(dims),
-					Distance: distance,
-				},
-			},
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("failed to create collection %q: %w", name, err)
+	if status.Code(err) != codes.NotFound {
+		return fmt.Errorf("get collection %q: %w", name, err)
 	}
-
-	return nil
+	return s.CreateIndex(ctx, name, dims, metric)
 }
+
+func pointID(scope, id string) *qdrant.PointId {
+	return qdrant.NewIDUUID(uuid.NewSHA1(uuid.NameSpaceOID, []byte(scope+":"+id)).String())
+}
+
+// A literal key such as user.lang must never turn into a nested payload path.
+func field(key string) string { return "m_" + hex.EncodeToString([]byte(key)) }
 
 // Add inserts or updates documents in the store.
 func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...func(*vectorstore.AddOptions)) error {
@@ -214,15 +204,10 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 		fn(&opts)
 	}
 
-	collection := s.collectionName(opts.Namespace)
-
-	// Auto-create collection if enabled
-	if s.opts.AutoCreateCollection && s.opts.Dimensions > 0 {
-		if err := s.ensureCollection(ctx, collection, s.opts.Dimensions, s.opts.Metric); err != nil {
-			return err
-		}
+	if !opts.Upsert {
+		return fmt.Errorf("qdrant insert-only: %w", errors.ErrUnsupported)
 	}
-
+	scope := remote.Scope(opts.Namespace)
 	points := make([]*qdrant.PointStruct, len(docs))
 	now := time.Now()
 
@@ -233,27 +218,28 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 			docID = uuid.New().String()
 		}
 
-		// Generate a deterministic UUID from the document ID for Qdrant
-		pointUUID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(docID)).String()
-
-		// Build payload
-		payload := make(map[string]*qdrant.Value)
-		payload["_id"] = &qdrant.Value{Kind: &qdrant.Value_StringValue{StringValue: docID}} // Store original ID
-		payload["content"] = &qdrant.Value{Kind: &qdrant.Value_StringValue{StringValue: doc.Content}}
-
+		payload := map[string]*qdrant.Value{
+			"_id": qdrant.NewValueString(docID), "content": qdrant.NewValueString(doc.Content), "agentmeshScope": qdrant.NewValueString(scope),
+		}
 		ts := doc.Timestamp
 		if ts.IsZero() {
 			ts = now.Add(time.Duration(i) * time.Nanosecond)
 		}
-		payload["timestamp"] = &qdrant.Value{Kind: &qdrant.Value_IntegerValue{IntegerValue: ts.UnixNano()}}
-
-		// Add metadata
+		payload["timestamp"] = qdrant.NewValueInt(ts.UnixNano())
 		for k, v := range doc.Metadata {
-			payload[k] = toQdrantValue(v)
+			switch v.(type) {
+			case int, int64, float64, bool, string:
+				value, err := qdrant.NewValue(v)
+				if err != nil {
+					return fmt.Errorf("qdrant metadata %q: %w", k, err)
+				}
+				payload[field(k)] = value
+			default:
+				return fmt.Errorf("qdrant metadata %q (%T): %w", k, v, errors.ErrUnsupported)
+			}
 		}
-
 		points[i] = &qdrant.PointStruct{
-			Id:      &qdrant.PointId{PointIdOptions: &qdrant.PointId_Uuid{Uuid: pointUUID}},
+			Id:      pointID(scope, docID),
 			Vectors: qdrant.NewVectors(doc.Embedding...),
 			Payload: payload,
 		}
@@ -261,7 +247,7 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 
 	wait := true
 	_, err := s.client.Upsert(ctx, &qdrant.UpsertPoints{
-		CollectionName: collection,
+		CollectionName: s.opts.CollectionName,
 		Points:         points,
 		Wait:           &wait,
 	})
@@ -275,133 +261,36 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 // Search finds documents similar to the query embedding.
 func (s *Store) Search(ctx context.Context, queryEmbedding embedding.Vector, opts vectorstore.SearchOptions) ([]vectorstore.Document, error) {
 	opts.Normalize()
-	collection := s.collectionName(opts.Namespace)
-
-	// Build filter
-	var filter *qdrant.Filter
-	if len(opts.Filter) > 0 {
-		filter = buildFilter(opts.Filter)
+	scope := remote.Scope(opts.Namespace)
+	filter, err := buildFilter(scope, opts.Filter)
+	if err != nil {
+		return nil, err
 	}
-
-	// Execute search
-	resp, err := s.client.Search(ctx, &qdrant.SearchPoints{
-		CollectionName: collection,
-		Vector:         queryEmbedding,
-		Limit:          safeconv.IntToUint64(opts.K),
+	limit := safeconv.IntToUint64(opts.K)
+	resp, err := s.client.Query(ctx, &qdrant.QueryPoints{
+		CollectionName: s.opts.CollectionName,
+		Query:          qdrant.NewQueryDense(queryEmbedding),
 		Filter:         filter,
-		WithPayload:    &qdrant.WithPayloadSelector{SelectorOptions: &qdrant.WithPayloadSelector_Enable{Enable: true}},
-		WithVectors:    &qdrant.WithVectorsSelector{SelectorOptions: &qdrant.WithVectorsSelector_Enable{Enable: opts.IncludeEmbeddings}},
-		ScoreThreshold: floatPtr(float32(opts.MinScore)),
+		Limit:          &limit,
+		WithPayload:    qdrant.NewWithPayload(true),
+		WithVectors:    qdrant.NewWithVectors(opts.IncludeEmbeddings),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("search failed: %w", err)
 	}
-
-	// Convert results
 	results := make([]vectorstore.Document, 0, len(resp.Result))
 	for _, point := range resp.Result {
-		doc := extractDocument(point, opts.IncludeEmbeddings)
-		results = append(results, doc)
-	}
-
-	return results, nil
-}
-
-// SearchHybrid performs a hybrid search combining dense vector similarity with sparse (keyword) search.
-// This uses Qdrant's Query API with Reciprocal Rank Fusion (RRF) to combine results from both searches.
-// Note: For keyword search, Qdrant requires a sparse vector field. If no sparse vectors are indexed,
-// this method will perform a pure dense search with the query text used for filtering if a text field exists.
-func (s *Store) SearchHybrid(ctx context.Context, query string, queryEmbedding embedding.Vector, opts vectorstore.HybridSearchOptions) ([]vectorstore.Document, error) {
-	opts.Normalize()
-	collection := s.collectionName(opts.Namespace)
-
-	// Build filter
-	var filter *qdrant.Filter
-	if len(opts.Filter) > 0 {
-		filter = buildFilter(opts.Filter)
-	}
-
-	// Determine fusion type based on options
-	// RRF (0) = Reciprocal Rank Fusion, DBSF (1) = Distribution-Based Score Fusion
-	fusion := qdrant.Fusion_RRF
-	if opts.FusionAlgorithm == vectorstore.FusionRelativeScore {
-		fusion = qdrant.Fusion(1) // DBSF - Distribution-Based Score Fusion
-	}
-
-	// Build prefetch queries for hybrid search
-	// The alpha value determines the weight: 0.0 = pure keyword, 1.0 = pure vector
-	prefetch := make([]*qdrant.PrefetchQuery, 0, 2)
-
-	k := safeconv.IntToUint64(opts.K)
-	prefetchLimit := k * 2 // Over-fetch for better fusion results
-
-	// Dense vector search prefetch (always included unless alpha is 0)
-	if opts.Alpha > 0 {
-		prefetch = append(prefetch, &qdrant.PrefetchQuery{
-			Query: qdrant.NewQueryDense(queryEmbedding),
-			Limit: &prefetchLimit,
-		})
-	}
-
-	// Keyword/text search prefetch (if alpha < 1 and query is not empty)
-	// This searches the content field for matching text
-	if opts.Alpha < 1 && query != "" {
-		// Use text match filter as a form of keyword search
-		textFilter := &qdrant.Filter{
-			Must: []*qdrant.Condition{
-				{
-					ConditionOneOf: &qdrant.Condition_Field{
-						Field: &qdrant.FieldCondition{
-							Key:   "content",
-							Match: &qdrant.Match{MatchValue: &qdrant.Match_Text{Text: query}},
-						},
-					},
-				},
-			},
+		if point.GetPayload()["agentmeshScope"].GetStringValue() != scope || point.GetPayload()["_id"].GetStringValue() == "" {
+			return nil, fmt.Errorf("qdrant: invalid document or unexpected namespace")
 		}
-
-		// If there's an existing filter, combine them
-		combinedFilter := textFilter
-		if filter != nil {
-			combinedFilter = &qdrant.Filter{
-				Must: append(textFilter.Must, filter.Must...),
-			}
-		}
-
-		prefetch = append(prefetch, &qdrant.PrefetchQuery{
-			Query:  qdrant.NewQueryDense(queryEmbedding),
-			Filter: combinedFilter,
-			Limit:  &prefetchLimit,
-		})
-	}
-
-	// If we only have one prefetch (either pure keyword or pure vector), just use regular search
-	if len(prefetch) <= 1 {
-		return s.Search(ctx, queryEmbedding, opts.SearchOptions)
-	}
-
-	// Execute hybrid query with fusion
-	resp, err := s.client.Query(ctx, &qdrant.QueryPoints{
-		CollectionName: collection,
-		Prefetch:       prefetch,
-		Query:          qdrant.NewQueryFusion(fusion),
-		Limit:          &k,
-		Filter:         filter,
-		WithPayload:    &qdrant.WithPayloadSelector{SelectorOptions: &qdrant.WithPayloadSelector_Enable{Enable: true}},
-		WithVectors:    &qdrant.WithVectorsSelector{SelectorOptions: &qdrant.WithVectorsSelector_Enable{Enable: opts.IncludeEmbeddings}},
-		ScoreThreshold: floatPtr(float32(opts.MinScore)),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("hybrid search failed: %w", err)
-	}
-
-	// Convert results
-	results := make([]vectorstore.Document, 0, len(resp.Result))
-	for _, point := range resp.Result {
 		doc := extractDocument(point, opts.IncludeEmbeddings)
-		results = append(results, doc)
+		if s.opts.Metric == embedding.Euclidean {
+			doc.Score = 1 / (1 + doc.Score)
+		}
+		if doc.Score >= opts.MinScore {
+			results = append(results, doc)
+		}
 	}
-
 	return results, nil
 }
 
@@ -411,17 +300,15 @@ func (s *Store) Delete(ctx context.Context, ids []string, namespace string) erro
 		return nil
 	}
 
-	collection := s.collectionName(namespace)
+	scope := remote.Scope(namespace)
 	pointIDs := make([]*qdrant.PointId, len(ids))
 	for i, id := range ids {
-		// Convert document ID to Qdrant UUID using the same mapping as Add
-		pointUUID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(id)).String()
-		pointIDs[i] = &qdrant.PointId{PointIdOptions: &qdrant.PointId_Uuid{Uuid: pointUUID}}
+		pointIDs[i] = pointID(scope, id)
 	}
 
 	wait := true
 	_, err := s.client.Delete(ctx, &qdrant.DeletePoints{
-		CollectionName: collection,
+		CollectionName: s.opts.CollectionName,
 		Points:         &qdrant.PointsSelector{PointsSelectorOneOf: &qdrant.PointsSelector_Points{Points: &qdrant.PointsIdsList{Ids: pointIDs}}},
 		Wait:           &wait,
 	})
@@ -434,6 +321,9 @@ func (s *Store) Delete(ctx context.Context, ids []string, namespace string) erro
 
 // Close releases resources.
 func (s *Store) Close() error {
+	if s.conn == nil {
+		return nil
+	}
 	return s.conn.Close()
 }
 
@@ -483,31 +373,8 @@ func (s *Store) ListIndexes(ctx context.Context) ([]string, error) {
 }
 
 // collectionName returns the collection name, using namespace as suffix if provided.
-func (s *Store) collectionName(namespace string) string {
-	if namespace == "" {
-		return s.opts.CollectionName
-	}
-	return s.opts.CollectionName + "_" + namespace
-}
-
-// extractDocument converts a Qdrant ScoredPoint to a Document.
 func extractDocument(point *qdrant.ScoredPoint, includeEmbeddings bool) vectorstore.Document {
-	doc := vectorstore.Document{
-		Score: float64(point.Score),
-	}
-
-	if point.Payload == nil {
-		return doc
-	}
-
-	// Get original document ID from payload
-	if v, ok := point.Payload["_id"]; ok {
-		doc.ID = v.GetStringValue()
-	} else {
-		// Fallback to Qdrant point ID
-		doc.ID = extractID(point.Id)
-	}
-
+	doc := vectorstore.Document{Score: float64(point.Score), ID: point.Payload["_id"].GetStringValue()}
 	if v, ok := point.Payload["content"]; ok {
 		doc.Content = v.GetStringValue()
 	}
@@ -519,8 +386,11 @@ func extractDocument(point *qdrant.ScoredPoint, includeEmbeddings bool) vectorst
 	// Extract metadata (exclude internal fields)
 	doc.Metadata = make(map[string]any)
 	for k, v := range point.Payload {
-		if k != "_id" && k != "content" && k != "timestamp" {
-			doc.Metadata[k] = fromQdrantValue(v)
+		if key, ok := strings.CutPrefix(k, "m_"); ok {
+			raw, err := hex.DecodeString(key)
+			if err == nil {
+				doc.Metadata[string(raw)] = fromQdrantValue(v)
+			}
 		}
 	}
 
@@ -570,23 +440,6 @@ func toQdrantDistance(metric embedding.Metric) qdrant.Distance {
 	}
 }
 
-func toQdrantValue(v any) *qdrant.Value {
-	switch val := v.(type) {
-	case string:
-		return &qdrant.Value{Kind: &qdrant.Value_StringValue{StringValue: val}}
-	case int:
-		return &qdrant.Value{Kind: &qdrant.Value_IntegerValue{IntegerValue: int64(val)}}
-	case int64:
-		return &qdrant.Value{Kind: &qdrant.Value_IntegerValue{IntegerValue: val}}
-	case float64:
-		return &qdrant.Value{Kind: &qdrant.Value_DoubleValue{DoubleValue: val}}
-	case bool:
-		return &qdrant.Value{Kind: &qdrant.Value_BoolValue{BoolValue: val}}
-	default:
-		return &qdrant.Value{Kind: &qdrant.Value_StringValue{StringValue: fmt.Sprintf("%v", v)}}
-	}
-}
-
 func fromQdrantValue(v *qdrant.Value) any {
 	switch k := v.Kind.(type) {
 	case *qdrant.Value_StringValue:
@@ -602,35 +455,37 @@ func fromQdrantValue(v *qdrant.Value) any {
 	}
 }
 
-func extractID(id *qdrant.PointId) string {
-	if id == nil {
-		return ""
+func buildFilter(scope string, filter vectorstore.Filter) (*qdrant.Filter, error) {
+	if err := filter.Validate(); err != nil {
+		return nil, err
 	}
-	switch v := id.PointIdOptions.(type) {
-	case *qdrant.PointId_Uuid:
-		return v.Uuid
-	case *qdrant.PointId_Num:
-		return fmt.Sprintf("%d", v.Num)
-	default:
-		return ""
+	must := []*qdrant.Condition{qdrant.NewMatch("agentmeshScope", scope)}
+	for key, v := range filter {
+		values, ok := v.([]any)
+		if !ok {
+			values = []any{v}
+		}
+		name := field(key)
+		anyOf := make([]*qdrant.Condition, 0, len(values))
+		for _, item := range values {
+			switch value := item.(type) {
+			case string:
+				anyOf = append(anyOf, qdrant.NewMatchKeyword(name, value))
+			case int:
+				anyOf = append(anyOf, qdrant.NewMatchInt(name, int64(value)))
+			case int64:
+				anyOf = append(anyOf, qdrant.NewMatchInt(name, value))
+			case bool:
+				anyOf = append(anyOf, qdrant.NewMatchBool(name, value))
+			default:
+				return nil, fmt.Errorf("qdrant filter %q (%T): %w", key, item, errors.ErrUnsupported)
+			}
+		}
+		if len(anyOf) == 1 {
+			must = append(must, anyOf[0])
+		} else {
+			must = append(must, qdrant.NewFilterAsCondition(&qdrant.Filter{Should: anyOf}))
+		}
 	}
-}
-
-func buildFilter(filter vectorstore.Filter) *qdrant.Filter {
-	must := make([]*qdrant.Condition, 0, len(filter))
-	for k, v := range filter {
-		must = append(must, &qdrant.Condition{
-			ConditionOneOf: &qdrant.Condition_Field{
-				Field: &qdrant.FieldCondition{
-					Key:   k,
-					Match: &qdrant.Match{MatchValue: &qdrant.Match_Keyword{Keyword: fmt.Sprintf("%v", v)}},
-				},
-			},
-		})
-	}
-	return &qdrant.Filter{Must: must}
-}
-
-func floatPtr(f float32) *float32 {
-	return &f
+	return &qdrant.Filter{Must: must}, nil
 }

@@ -2,14 +2,17 @@ package pinecone
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"maps"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/hupe1980/agentmesh/internal/safeconv"
 	"github.com/hupe1980/agentmesh/embedding"
+	"github.com/hupe1980/agentmesh/internal/safeconv"
 	"github.com/hupe1980/agentmesh/vectorstore"
+	"github.com/hupe1980/agentmesh/vectorstore/internal/remote"
 	"github.com/pinecone-io/go-pinecone/pinecone"
 	"google.golang.org/protobuf/types/known/structpb"
 )
@@ -58,7 +61,7 @@ type Options struct {
 	Region string
 
 	// SparseEncoder generates sparse vectors for hybrid search.
-	// If nil, SearchHybrid will perform pure vector search.
+	// A nonzero keyword weight requires an encoder and a dot-product index.
 	SparseEncoder SparseEncoder
 }
 
@@ -121,6 +124,21 @@ func New(client Client, idx IndexConnection, indexName string, optFns ...Option)
 	}
 }
 
+// SDK operations read Namespace from their receiver. Copy the lightweight
+// handle per request, sharing the underlying gRPC connection without racing.
+// A host-bound handle or custom implementation cannot switch namespaces.
+func (s *Store) index(namespace string) (IndexConnection, error) {
+	if idx, ok := s.idx.(*pinecone.IndexConnection); ok && idx.Namespace == "" {
+		bound := *idx
+		bound.Namespace = remote.Scope(namespace)
+		return &bound, nil
+	}
+	if namespace != "" {
+		return nil, fmt.Errorf("pinecone: namespace on bound index connection: %w", errors.ErrUnsupported)
+	}
+	return s.idx, nil
+}
+
 // Add inserts or updates documents in the store.
 func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...func(*vectorstore.AddOptions)) error {
 	if len(docs) == 0 {
@@ -134,7 +152,14 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 		fn(&opts)
 	}
 
-	// Build vectors
+	if !opts.Upsert {
+		return fmt.Errorf("pinecone: insert-only writes: %w", errors.ErrUnsupported)
+	}
+	idx, err := s.index(opts.Namespace)
+	if err != nil {
+		return err
+	}
+	scope := remote.Scope(opts.Namespace)
 	vectors := make([]*pinecone.Vector, len(docs))
 	now := time.Now()
 
@@ -144,18 +169,13 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 			docID = uuid.New().String()
 		}
 
-		// Build metadata
-		metadata := make(map[string]any)
-		metadata["content"] = doc.Content
-
-		ts := doc.Timestamp
-		if ts.IsZero() {
-			ts = now.Add(time.Duration(i) * time.Nanosecond)
+		if doc.Timestamp.IsZero() {
+			doc.Timestamp = now.Add(time.Duration(i) * time.Nanosecond)
 		}
-		metadata["timestamp"] = ts.UnixNano()
-
-		maps.Copy(metadata, doc.Metadata)
-
+		metadata, err := remote.Metadata(doc, scope)
+		if err != nil {
+			return err
+		}
 		metadataStruct, err := structpb.NewStruct(metadata)
 		if err != nil {
 			return fmt.Errorf("pinecone: failed to create metadata: %w", err)
@@ -166,9 +186,16 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 			Values:   doc.Embedding,
 			Metadata: metadataStruct,
 		}
+		if s.opts.SparseEncoder != nil {
+			sparse, err := s.sparse(doc.Content)
+			if err != nil {
+				return err
+			}
+			vectors[i].SparseValues = sparse
+		}
 	}
 
-	_, err := s.idx.UpsertVectors(ctx, vectors)
+	_, err = idx.UpsertVectors(ctx, vectors)
 	if err != nil {
 		return fmt.Errorf("pinecone: failed to upsert vectors: %w", err)
 	}
@@ -180,92 +207,81 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 func (s *Store) Search(ctx context.Context, queryEmbedding embedding.Vector, opts vectorstore.SearchOptions) ([]vectorstore.Document, error) {
 	opts.Normalize()
 
-	// Build metadata filter
-	filter, err := buildFilter(opts.Filter)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := s.idx.QueryByVectorValues(ctx, &pinecone.QueryByVectorValuesRequest{
-		Vector:          queryEmbedding,
-		TopK:            safeconv.IntToUint32(opts.K),
-		MetadataFilter:  filter,
-		IncludeValues:   opts.IncludeEmbeddings,
-		IncludeMetadata: true,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("pinecone: search failed: %w", err)
-	}
-
-	return convertMatches(resp.Matches, opts.MinScore, opts.IncludeEmbeddings), nil
+	return s.query(ctx, queryEmbedding, opts, nil, 1)
 }
 
-// SearchHybrid performs a hybrid search combining dense vector similarity with sparse (keyword) search.
-// This requires a SparseEncoder to be configured via WithSparseEncoder option.
-// If no sparse encoder is configured, this falls back to regular vector search.
-//
-// The alpha parameter controls the balance:
-//   - 0.0 = pure sparse/keyword search
-//   - 1.0 = pure dense/vector search
-//   - 0.5 = equal weighting (default)
-//
-// Note: Pinecone's hybrid search uses the sparse_vector field, which requires:
-// 1. A sparse encoder (BM25, SPLADE, etc.) to generate sparse vectors
-// 2. Vectors to be indexed with sparse values for hybrid search to work
+// SearchHybrid weights both query vectors for a single dot-product index.
 func (s *Store) SearchHybrid(ctx context.Context, query string, queryEmbedding embedding.Vector, opts vectorstore.HybridSearchOptions) ([]vectorstore.Document, error) {
 	opts.Normalize()
-
-	// If no sparse encoder is configured, fall back to regular search
-	if s.opts.SparseEncoder == nil {
+	if opts.Alpha == 1 {
 		return s.Search(ctx, queryEmbedding, opts.SearchOptions)
 	}
-
-	// If alpha is 1.0, use pure vector search
-	if opts.Alpha >= 1.0 {
-		return s.Search(ctx, queryEmbedding, opts.SearchOptions)
+	if math.IsNaN(opts.Alpha) {
+		return nil, errors.New("pinecone: invalid hybrid weight")
 	}
+	return s.query(ctx, queryEmbedding, opts.SearchOptions, &query, float32(opts.Alpha))
+}
 
-	// Generate sparse vector from query text
-	indices, values, err := s.opts.SparseEncoder.Encode(query)
+func (s *Store) sparse(text string) (*pinecone.SparseValues, error) {
+	if s.opts.SparseEncoder == nil || s.opts.Metric != embedding.DotProduct {
+		return nil, fmt.Errorf("pinecone: hybrid search requires WithSparseEncoder and WithMetric(embedding.DotProduct): %w", errors.ErrUnsupported)
+	}
+	indices, values, err := s.opts.SparseEncoder.Encode(text)
 	if err != nil {
 		return nil, fmt.Errorf("pinecone: failed to encode sparse vector: %w", err)
 	}
+	if len(indices) == 0 || len(indices) != len(values) {
+		return nil, errors.New("pinecone: empty or mismatched sparse vector")
+	}
+	return &pinecone.SparseValues{Indices: slices.Clone(indices), Values: slices.Clone(values)}, nil
+}
 
-	// Build metadata filter
-	filter, err := buildFilter(opts.Filter)
+func (s *Store) query(ctx context.Context, vector embedding.Vector, opts vectorstore.SearchOptions, text *string, alpha float32) ([]vectorstore.Document, error) {
+	idx, err := s.index(opts.Namespace)
 	if err != nil {
 		return nil, err
 	}
-
-	// Build sparse values
-	sparseValues := &pinecone.SparseValues{
-		Indices: indices,
-		Values:  values,
-	}
-
-	// Execute hybrid query
-	resp, err := s.idx.QueryByVectorValues(ctx, &pinecone.QueryByVectorValuesRequest{
-		Vector:          queryEmbedding,
-		SparseValues:    sparseValues,
-		TopK:            safeconv.IntToUint32(opts.K),
-		MetadataFilter:  filter,
-		IncludeValues:   opts.IncludeEmbeddings,
-		IncludeMetadata: true,
-	})
+	scope := remote.Scope(opts.Namespace)
+	filter, err := buildFilter(opts.Filter, scope)
 	if err != nil {
-		return nil, fmt.Errorf("pinecone: hybrid search failed: %w", err)
+		return nil, err
 	}
-
-	return convertMatches(resp.Matches, opts.MinScore, opts.IncludeEmbeddings), nil
+	req := &pinecone.QueryByVectorValuesRequest{
+		Vector: vector, TopK: safeconv.IntToUint32(opts.K), MetadataFilter: filter,
+		IncludeValues: opts.IncludeEmbeddings, IncludeMetadata: true,
+	}
+	if text != nil {
+		sparse, err := s.sparse(*text)
+		if err != nil {
+			return nil, err
+		}
+		req.SparseValues = sparse
+		for i := range sparse.Values {
+			sparse.Values[i] *= 1 - alpha
+		}
+		req.Vector = slices.Clone(vector)
+		for i := range req.Vector {
+			req.Vector[i] *= alpha
+		}
+	}
+	resp, err := idx.QueryByVectorValues(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("pinecone: search failed: %w", err)
+	}
+	return s.convertMatches(resp.Matches, opts, scope)
 }
 
 // Delete removes documents by ID.
-func (s *Store) Delete(ctx context.Context, ids []string, _ string) error {
+func (s *Store) Delete(ctx context.Context, ids []string, namespace string) error {
 	if len(ids) == 0 {
 		return nil
 	}
 
-	err := s.idx.DeleteVectorsById(ctx, ids)
+	idx, err := s.index(namespace)
+	if err != nil {
+		return err
+	}
+	err = idx.DeleteVectorsById(ctx, ids)
 	if err != nil {
 		return fmt.Errorf("pinecone: failed to delete vectors: %w", err)
 	}
@@ -323,58 +339,44 @@ func (s *Store) Close() error {
 }
 
 // buildFilter creates a Pinecone metadata filter from vectorstore filter options.
-func buildFilter(filter vectorstore.Filter) (*pinecone.MetadataFilter, error) {
-	if len(filter) == 0 {
-		return nil, nil
-	}
-
-	filterMap := make(map[string]any)
-	for k, v := range filter {
-		filterMap[k] = map[string]any{"$eq": v}
-	}
-	filterStruct, err := structpb.NewStruct(filterMap)
+func buildFilter(filter vectorstore.Filter, scope string) (*pinecone.MetadataFilter, error) {
+	f, err := remote.Filter(filter, scope)
 	if err != nil {
-		return nil, fmt.Errorf("pinecone: failed to create filter: %w", err)
+		return nil, err
 	}
-	return filterStruct, nil
+	for _, value := range filter {
+		list, _ := value.([]any)
+		for _, v := range list {
+			if _, ok := v.(bool); ok {
+				return nil, fmt.Errorf("pinecone: boolean list filter: %w", errors.ErrUnsupported)
+			}
+		}
+	}
+	return structpb.NewStruct(f)
 }
 
-// convertMatches converts Pinecone scored vectors to vectorstore documents.
-func convertMatches(matches []*pinecone.ScoredVector, minScore float64, includeEmbeddings bool) []vectorstore.Document {
+func (s *Store) convertMatches(matches []*pinecone.ScoredVector, opts vectorstore.SearchOptions, scope string) ([]vectorstore.Document, error) {
 	results := make([]vectorstore.Document, 0, len(matches))
 	for _, match := range matches {
-		score := float64(match.Score)
-		if score < minScore {
+		if match == nil || match.Vector == nil || match.Vector.Metadata == nil {
+			return nil, errors.New("pinecone: missing scoped result")
+		}
+		doc := vectorstore.Document{ID: match.Vector.Id, Score: float64(match.Score)}
+		if s.opts.Metric == embedding.Euclidean {
+			doc.Score = 1 / (1 + doc.Score)
+		}
+		if doc.Score < opts.MinScore {
 			continue
 		}
-
-		doc := vectorstore.Document{
-			ID:    match.Vector.Id,
-			Score: score,
+		if err := remote.ReadMetadata(&doc, match.Vector.Metadata.AsMap(), scope); err != nil {
+			return nil, err
 		}
-
-		// Extract metadata
-		if match.Vector.Metadata != nil {
-			metadata := match.Vector.Metadata.AsMap()
-			if content, ok := metadata["content"].(string); ok {
-				doc.Content = content
-				delete(metadata, "content")
-			}
-			if ts, ok := metadata["timestamp"].(float64); ok {
-				doc.Timestamp = time.Unix(0, int64(ts))
-				delete(metadata, "timestamp")
-			}
-			doc.Metadata = metadata
-		}
-
-		// Include embeddings if requested
-		if includeEmbeddings && match.Vector.Values != nil {
+		if opts.IncludeEmbeddings {
 			doc.Embedding = match.Vector.Values
 		}
-
 		results = append(results, doc)
 	}
-	return results
+	return results, nil
 }
 
 // toPineconeMetric converts embedding metric to Pinecone metric.

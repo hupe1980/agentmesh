@@ -467,9 +467,16 @@ components:
           type: string
           format: date-time
           nullable: true
-        duration:
-          type: number
-          description: Duration in seconds
+        truncated:
+          type: boolean
+          description: Earlier events have been evicted
+        review:
+          type: object
+          description: Pending graph interrupt requiring a host decision
+          properties:
+            durable:
+              type: boolean
+              description: The checkpoint store accepted this pause
 
     RunDetails:
       allOf:
@@ -488,9 +495,14 @@ components:
           type: string
         run_id:
           type: string
+        attempt:
+          type: integer
+          minimum: 1
+          description: Process-local invocation sequence when available
         type:
           type: string
-          enum: [node_start, node_complete, node_error, step_start, step_end, state_update, checkpoint, interrupt]
+          example: interrupt
+          description: Includes graph_start, graph_complete, graph_error, checkpoint, checkpoint_load, checkpoint_error, interrupt and resume
         timestamp:
           type: string
           format: date-time
@@ -502,6 +514,10 @@ components:
         payload:
           type: object
           properties:
+            metadata:
+              type: object
+              description: Interrupts report phase, pending count and durability
+              additionalProperties: true
             est_cost_usd:
               type: number
             total_tokens:
@@ -514,6 +530,9 @@ components:
     Analytics:
       type: object
       properties:
+        truncated:
+          type: boolean
+          description: Totals cover only retained events
         run_id:
           type: string
         graph_id:

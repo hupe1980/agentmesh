@@ -4,7 +4,7 @@ Follow a local round trip, rewriting a record under a new key and deriving a key
 random salt. The example password and temporary keys are for demonstration. Keep real
 key material separate from the store and retain the salt needed to reopen data.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/checkpoint_encryption

@@ -2,17 +2,22 @@ package s3vectors
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3vectors"
 	"github.com/aws/aws-sdk-go-v2/service/s3vectors/document"
 	"github.com/aws/aws-sdk-go-v2/service/s3vectors/types"
 	"github.com/google/uuid"
-	"github.com/hupe1980/agentmesh/internal/safeconv"
 	"github.com/hupe1980/agentmesh/embedding"
+	"github.com/hupe1980/agentmesh/internal/safeconv"
 	"github.com/hupe1980/agentmesh/vectorstore"
+	"github.com/hupe1980/agentmesh/vectorstore/internal/remote"
 )
 
 // Ensure Store implements the interfaces.
@@ -102,7 +107,10 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 		fn(&opts)
 	}
 
-	// S3 Vectors supports batch operations
+	if !opts.Upsert {
+		return fmt.Errorf("s3vectors: insert-only writes: %w", errors.ErrUnsupported)
+	}
+	scope := remote.Scope(opts.Namespace)
 	vectors := make([]types.PutInputVector, len(docs))
 	now := time.Now()
 
@@ -112,24 +120,18 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 			docID = uuid.New().String()
 		}
 
-		ts := doc.Timestamp
-		if ts.IsZero() {
-			ts = now.Add(time.Duration(i) * time.Nanosecond)
+		if !utf8.ValidString(docID) {
+			return errors.New("s3vectors: invalid document ID")
 		}
-
-		// Build metadata
-		metadata := make(map[string]any)
-		metadata["content"] = doc.Content
-		metadata["timestamp"] = ts.UnixNano()
-		if opts.Namespace != "" {
-			metadata["namespace"] = opts.Namespace
+		if doc.Timestamp.IsZero() {
+			doc.Timestamp = now.Add(time.Duration(i) * time.Nanosecond)
 		}
-		for k, v := range doc.Metadata {
-			metadata[k] = v
+		metadata, err := remote.Metadata(doc, scope)
+		if err != nil {
+			return err
 		}
-
 		vectors[i] = types.PutInputVector{
-			Key:      aws.String(docID),
+			Key:      aws.String(scope + "." + docID),
 			Data:     &types.VectorDataMemberFloat32{Value: doc.Embedding},
 			Metadata: toDocumentInterface(metadata),
 		}
@@ -150,6 +152,17 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 // Search finds documents similar to the query embedding.
 func (s *Store) Search(ctx context.Context, queryEmbedding embedding.Vector, opts vectorstore.SearchOptions) ([]vectorstore.Document, error) {
 	opts.Normalize()
+	if toS3VectorsMetric(s.opts.Metric) == "" {
+		return nil, fmt.Errorf("s3vectors: unsupported metric: %w", errors.ErrUnsupported)
+	}
+	if opts.IncludeEmbeddings {
+		return nil, fmt.Errorf("s3vectors: query embeddings: %w", errors.ErrUnsupported)
+	}
+	scope := remote.Scope(opts.Namespace)
+	filter, err := remote.Filter(opts.Filter, scope)
+	if err != nil {
+		return nil, err
+	}
 
 	input := &s3vectors.QueryVectorsInput{
 		VectorBucketName: aws.String(s.vectorBucketName),
@@ -157,19 +170,8 @@ func (s *Store) Search(ctx context.Context, queryEmbedding embedding.Vector, opt
 		QueryVector:      &types.VectorDataMemberFloat32{Value: queryEmbedding},
 		TopK:             aws.Int32(safeconv.IntToInt32(opts.K)),
 		ReturnMetadata:   true,
+		Filter:           toDocumentInterface(filter),
 		ReturnDistance:   true,
-	}
-
-	// Add filter if specified
-	if len(opts.Filter) > 0 || opts.Namespace != "" {
-		filterMap := make(map[string]any)
-		for k, v := range opts.Filter {
-			filterMap[k] = v
-		}
-		if opts.Namespace != "" {
-			filterMap["namespace"] = opts.Namespace
-		}
-		input.Filter = toDocumentInterface(filterMap)
 	}
 
 	resp, err := s.client.QueryVectors(ctx, input)
@@ -180,41 +182,34 @@ func (s *Store) Search(ctx context.Context, queryEmbedding embedding.Vector, opt
 	// Convert results
 	results := make([]vectorstore.Document, 0, len(resp.Vectors))
 	for _, v := range resp.Vectors {
-		// Convert distance to similarity score
-		score := 1.0
-		if v.Distance != nil {
-			score = 1.0 - float64(*v.Distance)
+		if v.Distance == nil {
+			return nil, errors.New("s3vectors: missing result distance")
 		}
-
+		distance := float64(*v.Distance)
+		score := 1 - distance
+		if s.opts.Metric == embedding.Euclidean {
+			score = 1 / (1 + distance)
+		}
 		if score < opts.MinScore {
 			continue
 		}
 
-		doc := vectorstore.Document{
-			ID:    aws.ToString(v.Key),
-			Score: score,
+		id, ok := strings.CutPrefix(aws.ToString(v.Key), scope+".")
+		if !ok || id == "" || v.Metadata == nil {
+			return nil, errors.New("s3vectors: invalid scoped result")
 		}
-
-		// Parse metadata
-		if v.Metadata != nil {
-			metadata := fromDocumentInterface(v.Metadata)
-			if content, ok := metadata["content"].(string); ok {
-				doc.Content = content
-				delete(metadata, "content")
-			}
-			if ts, ok := metadata["timestamp"].(float64); ok {
-				doc.Timestamp = time.Unix(0, int64(ts))
-				delete(metadata, "timestamp")
-			}
-			delete(metadata, "namespace")
-			if len(metadata) > 0 {
-				doc.Metadata = metadata
-			}
+		raw, err := v.Metadata.MarshalSmithyDocument()
+		if err != nil {
+			return nil, fmt.Errorf("s3vectors: read metadata: %w", err)
 		}
-
-		// S3 Vectors doesn't return vectors in query response by default
-		// Would need GetVectors for embeddings
-
+		var metadata map[string]any
+		if err := json.Unmarshal(raw, &metadata); err != nil {
+			return nil, fmt.Errorf("s3vectors: decode metadata: %w", err)
+		}
+		doc := vectorstore.Document{ID: id, Score: score}
+		if err := remote.ReadMetadata(&doc, metadata, scope); err != nil {
+			return nil, err
+		}
 		results = append(results, doc)
 	}
 
@@ -227,9 +222,14 @@ func (s *Store) Delete(ctx context.Context, ids []string, namespace string) erro
 		return nil
 	}
 
-	// Convert to aws.String pointers
+	scope := remote.Scope(namespace)
 	keys := make([]string, len(ids))
-	copy(keys, ids)
+	for i, id := range ids {
+		if !utf8.ValidString(id) {
+			return errors.New("s3vectors: invalid document ID")
+		}
+		keys[i] = scope + "." + id
+	}
 
 	_, err := s.client.DeleteVectors(ctx, &s3vectors.DeleteVectorsInput{
 		VectorBucketName: aws.String(s.vectorBucketName),
@@ -245,6 +245,9 @@ func (s *Store) Delete(ctx context.Context, ids []string, namespace string) erro
 
 // CreateIndex creates a new vector index.
 func (s *Store) CreateIndex(ctx context.Context, name string, dims int, metric embedding.Metric) error {
+	if toS3VectorsMetric(metric) == "" {
+		return fmt.Errorf("s3vectors: unsupported metric: %w", errors.ErrUnsupported)
+	}
 	_, err := s.client.CreateIndex(ctx, &s3vectors.CreateIndexInput{
 		VectorBucketName: aws.String(s.vectorBucketName),
 		IndexName:        aws.String(name),
@@ -302,23 +305,11 @@ func toS3VectorsMetric(m embedding.Metric) types.DistanceMetric {
 	case embedding.Euclidean:
 		return types.DistanceMetricEuclidean
 	default:
-		return types.DistanceMetricCosine
+		return ""
 	}
 }
 
 // toDocumentInterface converts a map to document.Interface for AWS SDK.
 func toDocumentInterface(m map[string]any) document.Interface {
 	return document.NewLazyDocument(m)
-}
-
-// fromDocumentInterface converts document.Interface to a map.
-func fromDocumentInterface(d document.Interface) map[string]any {
-	if d == nil {
-		return nil
-	}
-	var result map[string]any
-	if err := d.UnmarshalSmithyDocument(&result); err != nil {
-		return nil
-	}
-	return result
 }

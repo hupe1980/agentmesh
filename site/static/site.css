@@ -98,6 +98,7 @@ pre {overflow-x:auto;font:14px/1.8 var(--mono);padding:22px 24px;tab-size:4}
 pre code {font:inherit}
 .terminal pre {color:#f3f6f1}
 .terminal .result {color:#ff9974;padding-top:0}
+.recipe-lede {max-width:62ch;margin-top:18px}
 .cards {display:grid;grid-template-columns:repeat(3,1fr);margin-top:36px;gap:18px}
 .cards a {border:1px solid var(--line);border-radius:14px;padding:28px;background:#fffefa}
 .cards a:hover {border-color:var(--accent)}

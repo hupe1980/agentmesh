@@ -2,15 +2,19 @@ package weaviate
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"strings"
+	"math"
+	"strconv"
 	"time"
 
 	"github.com/go-openapi/strfmt"
 	"github.com/google/uuid"
-	"github.com/hupe1980/agentmesh/internal/floatconv"
 	"github.com/hupe1980/agentmesh/embedding"
+	"github.com/hupe1980/agentmesh/internal/floatconv"
 	"github.com/hupe1980/agentmesh/vectorstore"
+	"github.com/hupe1980/agentmesh/vectorstore/internal/remote"
 	weaviateclient "github.com/weaviate/weaviate-go-client/v5/weaviate"
 	"github.com/weaviate/weaviate-go-client/v5/weaviate/filters"
 	"github.com/weaviate/weaviate-go-client/v5/weaviate/graphql"
@@ -22,7 +26,7 @@ const (
 	fieldDistance  = "distance"
 	fieldDocID     = "docID"
 	fieldMetadata  = "metadata"
-	fieldNamespace = "namespace"
+	fieldNamespace = "agentmeshScope"
 	fieldText      = "text"
 	fieldTimestamp = "timestamp"
 )
@@ -227,9 +231,10 @@ func (s *Store) EnsureClass(ctx context.Context, name string, metric embedding.M
 				Description: "Original document ID",
 			},
 			{
-				Name:        fieldNamespace,
-				DataType:    []string{fieldText},
-				Description: "Document namespace",
+				Name:         fieldNamespace,
+				DataType:     []string{fieldText},
+				Description:  "Exact partition token",
+				Tokenization: models.PropertyTokenizationField,
 			},
 			{
 				Name:        fieldTimestamp,
@@ -268,6 +273,10 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 		fn(&opts)
 	}
 
+	if !opts.Upsert {
+		return fmt.Errorf("weaviate: insert-only writes: %w", errors.ErrUnsupported)
+	}
+	scope := remote.Scope(opts.Namespace)
 	objects := make([]*models.Object, len(docs))
 	now := time.Now()
 
@@ -282,26 +291,22 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 			ts = now.Add(time.Duration(i) * time.Nanosecond)
 		}
 
-		// Encode metadata as JSON string
-		metadataJSON := "{}"
-		if len(doc.Metadata) > 0 {
-			metadataJSON = encodeMetadata(doc.Metadata)
+		metadata, err := json.Marshal(doc.Metadata)
+		if err != nil {
+			return fmt.Errorf("weaviate: encode metadata: %w", err)
 		}
 
 		properties := map[string]any{
 			fieldContent:   doc.Content,
 			fieldDocID:     docID,
-			fieldNamespace: opts.Namespace,
+			fieldNamespace: scope,
 			fieldTimestamp: ts.UnixNano(),
-			fieldMetadata:  metadataJSON,
+			fieldMetadata:  string(metadata),
 		}
-
-		// Generate deterministic UUID from docID
-		objectUUID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(docID)).String()
 
 		objects[i] = &models.Object{
 			Class:      s.opts.ClassName,
-			ID:         strfmt.UUID(objectUUID),
+			ID:         strfmt.UUID(objectID(scope, docID)),
 			Properties: properties,
 			Vector:     doc.Embedding,
 		}
@@ -322,28 +327,23 @@ func (s *Store) Add(ctx context.Context, docs []vectorstore.Document, optFns ...
 	return nil
 }
 
+func searchFields(score string, embeddings bool) []graphql.Field {
+	extra := []graphql.Field{{Name: score}}
+	if embeddings {
+		extra = append(extra, graphql.Field{Name: "vector"})
+	}
+	return []graphql.Field{{Name: fieldContent}, {Name: fieldDocID}, {Name: fieldNamespace}, {Name: fieldTimestamp}, {Name: fieldMetadata}, {Name: "_additional", Fields: extra}}
+}
+
 // Search finds documents similar to the query embedding.
 func (s *Store) Search(ctx context.Context, queryEmbedding embedding.Vector, opts vectorstore.SearchOptions) ([]vectorstore.Document, error) {
 	opts.Normalize()
 
-	// Build fields to return
-	fields := []graphql.Field{
-		{Name: fieldContent},
-		{Name: fieldDocID},
-		{Name: fieldNamespace},
-		{Name: fieldTimestamp},
-		{Name: fieldMetadata},
-		{Name: "_additional", Fields: []graphql.Field{
-			{Name: "id"},
-			{Name: fieldDistance},
-			{Name: "vector"},
-		}},
-	}
+	fields := searchFields(fieldDistance, opts.IncludeEmbeddings)
 
-	// Build where filter if needed
-	var where *filters.WhereBuilder
-	if opts.Namespace != "" || len(opts.Filter) > 0 {
-		where = s.buildWhereFilter(opts.Namespace, opts.Filter)
+	where, err := scopeFilter(opts.Namespace, opts.Filter)
+	if err != nil {
+		return nil, err
 	}
 
 	result, err := s.client.GraphQLQuery(ctx, s.opts.ClassName, fields, queryEmbedding, opts.K, where)
@@ -363,25 +363,11 @@ func (s *Store) Search(ctx context.Context, queryEmbedding embedding.Vector, opt
 func (s *Store) SearchHybrid(ctx context.Context, query string, queryEmbedding embedding.Vector, opts vectorstore.HybridSearchOptions) ([]vectorstore.Document, error) {
 	opts.Normalize()
 
-	// Build fields to return
-	fields := []graphql.Field{
-		{Name: fieldContent},
-		{Name: fieldDocID},
-		{Name: fieldNamespace},
-		{Name: fieldTimestamp},
-		{Name: fieldMetadata},
-		{Name: "_additional", Fields: []graphql.Field{
-			{Name: "id"},
-			{Name: fieldDistance},
-			{Name: "score"},
-			{Name: "vector"},
-		}},
-	}
+	fields := searchFields("score", opts.IncludeEmbeddings)
 
-	// Build where filter if needed
-	var where *filters.WhereBuilder
-	if opts.Namespace != "" || len(opts.Filter) > 0 {
-		where = s.buildWhereFilter(opts.Namespace, opts.Filter)
+	where, err := scopeFilter(opts.Namespace, opts.Filter)
+	if err != nil {
+		return nil, err
 	}
 
 	result, err := s.client.GraphQLHybridQuery(
@@ -406,26 +392,17 @@ func (s *Store) SearchHybrid(ctx context.Context, query string, queryEmbedding e
 	return s.parseSearchResults(result, opts.SearchOptions)
 }
 
-// buildWhereFilter constructs a Weaviate where filter.
-func (s *Store) buildWhereFilter(namespace string, _ vectorstore.Filter) *filters.WhereBuilder {
-	var conditions []*filters.WhereBuilder
+// A scope contains only letters and digits, so the separator is unambiguous.
+func objectID(scope, id string) string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(scope+"."+id)).String()
+}
 
-	if namespace != "" {
-		conditions = append(conditions, filters.Where().
-			WithPath([]string{fieldNamespace}).
-			WithOperator(filters.Equal).
-			WithValueText(namespace))
+func scopeFilter(namespace string, filter vectorstore.Filter) (*filters.WhereBuilder, error) {
+	if len(filter) > 0 {
+		return nil, fmt.Errorf("weaviate: metadata filters on JSON text: %w", errors.ErrUnsupported)
 	}
-
-	if len(conditions) == 0 {
-		return nil
-	}
-
-	if len(conditions) == 1 {
-		return conditions[0]
-	}
-
-	return filters.Where().WithOperator(filters.And).WithOperands(conditions)
+	return filters.Where().WithPath([]string{fieldNamespace}).
+		WithOperator(filters.Equal).WithValueText(remote.Scope(namespace)), nil
 }
 
 // parseSearchResults converts Weaviate GraphQL results to Documents.
@@ -440,12 +417,13 @@ func (s *Store) parseSearchResults(result *models.GraphQLResponse, opts vectorst
 		return nil, nil
 	}
 
+	scope := remote.Scope(opts.Namespace)
 	results := make([]vectorstore.Document, 0, len(items))
 
 	for _, item := range items {
 		props, ok := item.(map[string]any)
-		if !ok {
-			continue
+		if !ok || props[fieldNamespace] != scope {
+			return nil, fmt.Errorf("weaviate: unexpected result namespace")
 		}
 
 		doc := vectorstore.Document{}
@@ -461,11 +439,15 @@ func (s *Store) parseSearchResults(result *models.GraphQLResponse, opts vectorst
 			doc.Timestamp = time.Unix(0, int64(ts))
 		}
 		if metadataJSON, ok := props[fieldMetadata].(string); ok {
-			doc.Metadata = decodeMetadata(metadataJSON)
+			if err := json.Unmarshal([]byte(metadataJSON), &doc.Metadata); err != nil {
+				return nil, fmt.Errorf("weaviate: decode metadata: %w", err)
+			}
 		}
 
 		// Extract additional fields
-		s.parseAdditionalFields(props, opts, &doc)
+		if err := s.parseAdditionalFields(props, opts, &doc); err != nil {
+			return nil, err
+		}
 
 		// Apply min score filter
 		if doc.Score < opts.MinScore {
@@ -479,35 +461,53 @@ func (s *Store) parseSearchResults(result *models.GraphQLResponse, opts vectorst
 }
 
 // parseAdditionalFields extracts distance and vector from _additional fields.
-func (s *Store) parseAdditionalFields(props map[string]any, opts vectorstore.SearchOptions, doc *vectorstore.Document) {
+func (s *Store) parseAdditionalFields(props map[string]any, opts vectorstore.SearchOptions, doc *vectorstore.Document) error {
 	additional, ok := props["_additional"].(map[string]any)
 	if !ok {
-		return
+		return errors.New("weaviate: missing result score")
 	}
 
-	if distance, ok := additional[fieldDistance].(float64); ok {
-		// Convert distance to similarity score (1 - distance for cosine)
-		doc.Score = 1 - distance
+	switch score := additional["score"].(type) {
+	case string:
+		value, err := strconv.ParseFloat(score, 64)
+		if err != nil {
+			return fmt.Errorf("weaviate: invalid result score: %w", err)
+		}
+		doc.Score = value
+	case float64:
+		doc.Score = score
+	default:
+		if distance, ok := additional[fieldDistance].(float64); ok {
+			switch s.opts.Metric {
+			case embedding.DotProduct:
+				doc.Score = -distance
+			case embedding.Euclidean:
+				doc.Score = 1 / (1 + math.Sqrt(distance))
+			default:
+				doc.Score = 1 - distance
+			}
+		}
 	}
-
+	if math.IsNaN(doc.Score) || math.IsInf(doc.Score, 0) {
+		return errors.New("weaviate: nonfinite score")
+	}
 	if opts.IncludeEmbeddings {
 		if vector, ok := additional["vector"].([]any); ok {
 			doc.Embedding = floatconv.ToFloat32FromAny(vector)
 		}
 	}
+	return nil
 }
 
 // Delete removes documents by ID.
-func (s *Store) Delete(ctx context.Context, ids []string, _ string) error {
+func (s *Store) Delete(ctx context.Context, ids []string, namespace string) error {
 	if len(ids) == 0 {
 		return nil
 	}
 
+	scope := remote.Scope(namespace)
 	for _, id := range ids {
-		// Generate the same UUID used during insertion
-		objectUUID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(id)).String()
-
-		err := s.client.DeleteObject(ctx, s.opts.ClassName, objectUUID)
+		err := s.client.DeleteObject(ctx, s.opts.ClassName, objectID(scope, id))
 		if err != nil {
 			return fmt.Errorf("weaviate: failed to delete object %q: %w", id, err)
 		}
@@ -564,39 +564,4 @@ func toWeaviateDistance(m embedding.Metric) string {
 	default:
 		return "cosine"
 	}
-}
-
-// encodeMetadata encodes metadata map to JSON string.
-func encodeMetadata(m map[string]any) string {
-	var sb strings.Builder
-	sb.WriteString("{")
-	first := true
-	for k, v := range m {
-		if !first {
-			sb.WriteString(",")
-		}
-		first = false
-		fmt.Fprintf(&sb, "%q:", k)
-		switch val := v.(type) {
-		case string:
-			fmt.Fprintf(&sb, "%q", val)
-		case float64, int, int64, float32:
-			fmt.Fprintf(&sb, "%v", val)
-		case bool:
-			fmt.Fprintf(&sb, "%v", val)
-		default:
-			fmt.Fprintf(&sb, "%q", fmt.Sprintf("%v", val))
-		}
-	}
-	sb.WriteString("}")
-	return sb.String()
-}
-
-// decodeMetadata decodes JSON string to metadata map.
-func decodeMetadata(s string) map[string]any {
-	if s == "" || s == "{}" {
-		return nil
-	}
-	result := make(map[string]any)
-	return result
 }

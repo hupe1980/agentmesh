@@ -5,16 +5,17 @@
 //   - Streaming responses for real-time output
 //   - Using the agent.NewRAG builder for clean configuration
 //
-// Run: OPENAI_API_KEY=sk-... go run main.go
-
+// Set OPENAI_API_KEY and run go run ./examples/basic_rag from the repository root.
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/hupe1980/agentmesh/agent"
 	embeddingOpenAI "github.com/hupe1980/agentmesh/embedding/openai"
@@ -38,7 +39,8 @@ func run() error {
 		return fmt.Errorf("OPENAI_API_KEY environment variable is required")
 	}
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 
 	fmt.Println("=== AgentMesh Basic RAG Example ===")
 	fmt.Println()
@@ -83,16 +85,16 @@ func run() error {
 
 	// Step 3: Create retriever
 	retriever := retrieval.NewVectorStoreRetriever(store, embedder,
-		retrieval.WithK(5),        // Retrieve top 5 most relevant documents
-		retrieval.WithMinScore(0), // Include all matches
+		retrieval.WithK(5),
 	)
 
 	// Step 4: Create RAG agent with streaming enabled
 	ragAgent, err := agent.NewRAG(
 		openai.NewModel(),
 		retriever,
-		agent.WithInstructions("You are a helpful assistant that answers questions about AgentMesh. Use the provided context to give accurate, concise answers."),
-		agent.WithStreaming(true), // Enable streaming for real-time output
+		agent.WithInstructions("Answer questions about AgentMesh concisely."),
+		agent.WithEvidenceLimits(4, 8<<10),
+		agent.WithStreaming(true),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create RAG agent: %w", err)
@@ -103,31 +105,29 @@ func run() error {
 	fmt.Printf("Question: %s\n\n", question)
 	fmt.Print("Answer: ")
 
-	// Run the agent with streaming
-	// Partial messages are streamed via the iterator
-	messages := []message.Message{
-		message.NewHumanMessageFromText(question),
-	}
-
-	for msg, err := range ragAgent.Run(ctx, messages) {
+	input := []message.Message{message.NewHumanMessageFromText(question)}
+	previewed := false
+	for msg, err := range ragAgent.Run(ctx, input) {
+		if errors.Is(err, agent.ErrNoEvidence) {
+			fmt.Println("No eligible sources.")
+			return nil
+		}
 		if err != nil {
-			return fmt.Errorf("agent execution failed: %w", err)
+			return fmt.Errorf("answer incomplete: %w", err)
 		}
-
-		// Print streaming chunks as they arrive
-		// AIMessageChunk = streaming partial output (print immediately)
-		// AIMessage = final complete message (already in state, skip printing to avoid duplication)
-		if chunk, ok := msg.(*message.AIMessageChunk); ok {
-			fmt.Print(chunk.String())
+		switch m := msg.(type) {
+		case *message.AIMessageChunk:
+			if text := m.String(); text != "" {
+				fmt.Print(text)
+				previewed = true
+			}
+		case *message.AIMessage:
+			// A buffered provider can return the complete answer directly.
+			if !previewed {
+				fmt.Print(m.String())
+			}
 		}
 	}
-
-	fmt.Println() // New line after streaming completes
 	fmt.Println()
-
-	// To access retrieved documents, we need to use RunWithState
-	// For simplicity, this example just shows the streaming output
-	fmt.Println("✅ RAG agent completed successfully!")
-
 	return nil
 }

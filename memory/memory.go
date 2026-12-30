@@ -2,7 +2,9 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hupe1980/agentmesh/message"
 )
@@ -13,15 +15,33 @@ type Memory interface {
 	// Store persists messages for a given session/user identifier.
 	Store(ctx context.Context, sessionID string, messages []message.Message) error
 
-	// Recall retrieves messages for a session based on the provided filter.
-	// The filter can specify semantic queries, time ranges, metadata, etc.
+	// Recall returns owned messages, newest first without a query.
+	// A vector query ranks matching messages by similarity instead.
 	Recall(ctx context.Context, sessionID string, filter RecallFilter) ([]message.Message, error)
 
 	// Clear removes all messages for a given session.
 	Clear(ctx context.Context, sessionID string) error
 
-	// Sessions returns all session IDs that have stored messages.
+	// Sessions returns session IDs observed by this memory instance.
 	Sessions(ctx context.Context) ([]string, error)
+}
+
+// HistoryReader can select recent and relevant messages in one conversation.
+// Return the union in chronological order, counting a stored message only
+// once even if both selections found it. Distinct messages may have equal text.
+// Use zero recent messages to select by relevance alone.
+type HistoryReader interface {
+	History(ctx context.Context, sessionID string, recent int, relevant RecallFilter) ([]message.Message, error)
+}
+
+func checkSession(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if id == "" || !utf8.ValidString(id) {
+		return errors.New("memory: session ID must be nonempty UTF-8")
+	}
+	return nil
 }
 
 // RecallFilter specifies criteria for retrieving messages from memory.
@@ -65,15 +85,4 @@ func (f *RecallFilter) Normalize() {
 	if f.MinScore > 1 {
 		f.MinScore = 1
 	}
-}
-
-// MessageEntry represents a stored message with metadata and embeddings.
-type MessageEntry struct {
-	ID        string
-	SessionID string
-	Message   message.Message
-	Embedding []float64
-	Score     float64 // Similarity score (for search results)
-	Timestamp time.Time
-	Metadata  map[string]string
 }

@@ -2,12 +2,13 @@ package tool
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"sync"
-	"sync/atomic"
+	"time"
 
 	"github.com/hupe1980/agentmesh/internal/safego"
-	"time"
 
 	"github.com/hupe1980/agentmesh/event"
 	"github.com/hupe1980/agentmesh/logging"
@@ -51,17 +52,17 @@ type ExecutionResult struct {
 // Executor handles the complete lifecycle of tool executions.
 //
 // This interface allows users to provide custom executor implementations
-// for specialized behavior (e.g., rate limiting, caching, custom parallelism).
+// for specialized behavior such as rate limiting or custom parallelism.
 //
 // Example custom implementations:
 //   - RateLimitedExecutor: Wraps with rate limiting
-//   - CachedExecutor: Caches deterministic tool results
 //   - CircuitBreakerExecutor: Implements circuit breaker pattern
 //   - BatchedExecutor: Batches multiple calls for efficiency
 type Executor interface {
-	// Execute runs one or more tool calls with full lifecycle.
-	// Returns execution results for each tool call in the same order.
-	// The executor handles observability and error recovery.
+	// Execute returns a batch error and no results for failed preflight.
+	// Otherwise each input has a matching result in order, even after errors.
+	// Check both the batch error and each result. A skipped tool did not run.
+	// An interrupted call can have an unknown external outcome.
 	Execute(ctx context.Context, calls []Call) ([]ExecutionResult, error)
 }
 
@@ -77,7 +78,7 @@ type executorConfig struct {
 // defaultExecutorConfig returns an executorConfig with sensible defaults.
 func defaultExecutorConfig(registry map[string]Tool) executorConfig {
 	return executorConfig{
-		registry:        registry,
+		registry:        maps.Clone(registry),
 		continueOnError: false,
 		errorPrefix:     "tool executor",
 	}
@@ -131,7 +132,8 @@ func (s SharedExecutorOption) applyExecutor(cfg *executorConfig) {
 }
 
 // WithContinueOnError configures error handling behavior.
-// If true, execution continues even when individual tools fail.
+// If true, execution continues after ordinary tool errors. Cancellation and
+// deadlines always stop admission. Calls already running can still finish.
 // Errors are still returned in ExecutionResult.Error for each failed tool.
 //
 // Works with both SequentialExecutor and ParallelExecutor.
@@ -270,79 +272,84 @@ func NewExecutor(registry map[string]Tool, opts ...ExecutorOption) Executor {
 	return NewSequentialExecutor(registry, opts...)
 }
 
-// Execute implements Executor for SequentialExecutor.
+// Execute validates the batch and runs calls in input order.
 func (e *SequentialExecutor) Execute(ctx context.Context, calls []Call) ([]ExecutionResult, error) {
-	results := make([]ExecutionResult, 0, len(calls))
-
-	for _, call := range calls {
-		result := executeSingleTool(ctx, call, e.registry, e.errorPrefix)
-		results = append(results, result)
-
-		if result.Error != nil && !e.continueOnError {
-			return results, result.Error
-		}
-	}
-
-	return results, ctx.Err()
+	return e.execute(ctx, calls, 1)
 }
 
-// Execute implements Executor for ParallelExecutor.
+// Execute validates the batch, then runs up to the configured number of
+// independent calls concurrently. Results retain the original call order.
 func (e *ParallelExecutor) Execute(ctx context.Context, calls []Call) ([]ExecutionResult, error) {
-	results := make([]ExecutionResult, len(calls))
 	workers := len(calls)
 	if e.maxConcurrency > 0 {
 		workers = min(workers, e.maxConcurrency)
 	}
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			for {
-				i := int(next.Add(1) - 1)
-				if i >= len(calls) {
-					return
-				}
-				results[i] = executeSingleTool(ctx, calls[i], e.registry, e.errorPrefix)
+	return e.execute(ctx, calls, workers)
+}
+
+func (e *executorConfig) execute(parent context.Context, calls []Call, workers int) ([]ExecutionResult, error) {
+	if err := ValidateCalls(parent, calls, e.registry); err != nil && parent.Err() == nil {
+		return nil, fmt.Errorf("%s: %w", e.errorPrefix, err)
+	}
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	results := make([]ExecutionResult, len(calls))
+	// Admission and the first failure share one lock. No queue of goroutines
+	// waits on a semaphore. Calls already admitted must observe cancellation.
+	var mu sync.Mutex
+	next := 0
+	work := func() {
+		for {
+			mu.Lock()
+			if ctx.Err() != nil || next == len(calls) {
+				mu.Unlock()
+				return
 			}
-		}()
-	}
-	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return results, err
-	}
-	if !e.continueOnError {
-		for i := range results {
-			if err := results[i].Error; err != nil {
-				return results, err
+			i := next
+			next++
+			mu.Unlock()
+			call := calls[i]
+			result := executeSingleTool(ctx, call, e.registry[call.Name])
+			results[i] = result
+			if err := result.Error; err != nil && (!e.continueOnError || errors.Is(err, ErrOutcomeUnknown)) {
+				mu.Lock()
+				cancel(err)
+				mu.Unlock()
+				return
 			}
 		}
 	}
-	return results, nil
+	var wg sync.WaitGroup
+	for i := 1; i < workers && ctx.Err() == nil; i++ {
+		wg.Go(work)
+	}
+	work()
+	wg.Wait()
+	cause := context.Cause(ctx)
+	if err := parent.Err(); err != nil && !errors.Is(cause, err) {
+		cause = errors.Join(cause, err)
+	}
+	for i := next; i < len(calls); i++ {
+		results[i] = ExecutionResult{ToolCallID: calls[i].ID, ToolName: calls[i].Name, Error: errors.Join(ErrSkipped, ctx.Err())}
+	}
+	return results, cause
 }
 
 // executeSingleTool is a shared helper used by all executor implementations.
 // It executes a single tool call with full lifecycle management including
 // observability and error handling.
-func executeSingleTool(ctx context.Context, call Call, registry map[string]Tool, errorPrefix string) ExecutionResult {
+func executeSingleTool(ctx context.Context, call Call, t Tool) ExecutionResult {
 	result := ExecutionResult{
 		ToolCallID: call.ID,
 		ToolName:   call.Name,
 	}
 
 	if err := ctx.Err(); err != nil {
-		result.Error = err
-		return result
-	}
-	// 1. Get tool from registry
-	t := registry[call.Name]
-	if t == nil {
-		result.Error = fmt.Errorf("%s: tool %q not registered", errorPrefix, call.Name)
+		result.Error = errors.Join(ErrSkipped, err)
 		return result
 	}
 
-	// 2. Start observability
+	// Start observability
 	tp := trace.FromContext(ctx)
 	tracer := tp.Tracer("agentmesh.tool")
 	ctx, span := tracer.Start(ctx, "tool.execute",
@@ -361,7 +368,7 @@ func executeSingleTool(ctx context.Context, call Call, registry map[string]Tool,
 	counter := mp.Counter("tool.executions")
 	counter.Add(ctx, 1, metrics.Attr{Key: toolField, Value: call.Name})
 
-	// 2b. Publish tool start event
+	// Publish tool start event
 	event.Publish(ctx, event.Event{
 		Type:      event.EventToolStart,
 		Timestamp: startTime,
@@ -371,23 +378,30 @@ func executeSingleTool(ctx context.Context, call Call, registry map[string]Tool,
 		},
 	})
 
-	// 3. Execute tool
+	// Check again after synchronous start handlers.
+	if err := ctx.Err(); err != nil {
+		toolErr = errors.Join(ErrSkipped, err)
+		result.Error = toolErr
+		return result
+	}
 	toolResult, err := safego.Call(func() (any, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		return t.Call(ctx, call.Arguments)
 	})
+	if ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+		err = errors.Join(err, ctx.Err())
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		err = errors.Join(ErrOutcomeUnknown, err)
+	}
 	result.Duration = time.Since(startTime)
 
-	// 4. Record metrics
+	// Record metrics
 	histogram := mp.Histogram("tool.duration_ms")
 	histogram.Record(ctx, float64(result.Duration.Milliseconds()),
 		metrics.Attr{Key: toolField, Value: call.Name})
 
 	if err != nil {
 		toolErr = err
-		// 5a. Handle error
 		errorCounter := mp.Counter("tool.errors")
 		errorCounter.Add(ctx, 1, metrics.Attr{Key: toolField, Value: call.Name})
 		logger.Error("tool execution failed", toolField, call.Name, "error", err, "duration_ms", result.Duration.Milliseconds())
@@ -408,7 +422,6 @@ func executeSingleTool(ctx context.Context, call Call, registry map[string]Tool,
 		return result
 	}
 
-	// 5b. Success
 	logger.Debug("tool execution completed", toolField, call.Name, "duration_ms", result.Duration.Milliseconds())
 
 	// Publish tool complete event

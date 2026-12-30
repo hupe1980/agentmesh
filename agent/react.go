@@ -3,38 +3,16 @@ package agent
 import (
 	"fmt"
 
-	"github.com/hupe1980/agentmesh/internal/validate"
 	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/internal/validate"
 	"github.com/hupe1980/agentmesh/model"
 	"github.com/hupe1980/agentmesh/schema"
 	"github.com/hupe1980/agentmesh/tool"
 )
 
-// NewReAct creates a Reasoning and Acting (ReAct) agent that iteratively:
-//  1. Reasons about the task
-//  2. Decides which tool to use (if tools provided)
-//  3. Observes the result
-//  4. Repeats until the answer is found
-//
-// Returns a Graph that processes message sequences and streams execution results.
-//
-// This pattern is effective for multi-step problem solving with tool use.
-//
-// You can provide tools in two ways:
-//  1. Static list: use WithTools() option
-//  2. Dynamic toolset: use WithToolset() option for runtime tool discovery
-//
-// Example with static tools:
-//
-//	agent, err := agent.NewReAct(model,
-//	    agent.WithTools(searchTool, calculatorTool),
-//	    agent.WithMaxIterations(5))
-//
-// Example with dynamic toolset:
-//
-//	agent, err := agent.NewReAct(model,
-//	    agent.WithToolset(mcpToolset),
-//	    agent.WithMaxIterations(5))
+// NewReAct builds a model and tool loop. Static tools are checked now.
+// Dynamic tools are resolved and checked on each turn. Use [WithToolReview]
+// to pause before dispatch and [WithMaxIterations] to bound graph steps.
 func NewReAct(mdl model.Model, opts ...ReActOption) (*graph.Graph, error) {
 	if err := validate.NotNil(mdl, "model"); err != nil {
 		return nil, err
@@ -45,23 +23,24 @@ func NewReAct(mdl model.Model, opts ...ReActOption) (*graph.Graph, error) {
 		opt.applyReAct(&config)
 	}
 
-	// Handle structured output fallback if needed
+	if err := config.validate(); err != nil {
+		return nil, err
+	}
+
 	outputSchema, tools, err := prepareStructuredOutputFallback(mdl, config.outputSchema, config.tools)
 	if err != nil {
 		return nil, err
 	}
 
-	// Combine static tools with any toolsets into a single toolset
 	combinedToolset := buildCombinedToolset(tools, config.toolsets)
 
-	// Build model node options
 	modelNodeOpts := []ModelNodeOption{
 		WithModelName("react-model"),
+		func(c *ModelNodeConfig) { c.review = config.review },
 		WithModelToolset(combinedToolset),
 		WithModelStreaming(config.streaming),
 	}
 
-	// Add middleware if configured
 	if len(config.modelMiddleware) > 0 {
 		modelNodeOpts = append(modelNodeOpts, WithModelNodeMiddleware(config.modelMiddleware...))
 	}
@@ -71,30 +50,46 @@ func NewReAct(mdl model.Model, opts ...ReActOption) (*graph.Graph, error) {
 		modelNodeOpts = append(modelNodeOpts, WithModelOutputSchema(outputSchema))
 	}
 
-	// Add instructions if configured
 	if config.instructions != nil {
 		modelNodeOpts = append(modelNodeOpts, func(c *ModelNodeConfig) {
 			c.Instructions = config.instructions
 		})
 	}
 
-	// Create model node function with dynamic tool discovery
 	modelFn, err := NewModelNodeFunc(mdl, modelNodeOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("agent/react: create model node: %w", err)
 	}
 
-	// Create tool node function with dynamic tool resolution
 	toolFn, err := NewToolNodeFunc(
 		WithToolNodeToolset(combinedToolset),
+		func(c *ToolNodeConfig) {
+			if config.review != nil {
+				c.beforeExecute = config.review.verify
+			}
+		},
 		WithToolNodeMiddleware(config.toolMiddleware...),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("agent/react: create tool node: %w", err)
 	}
 
-	// Build and configure graph
 	return buildReActGraph(modelFn, toolFn, config)
+}
+
+func (config *reActOptions) validate() error {
+	if r := config.review; r != nil && (validate.NotNil(r.Store, "review store") != nil || r.Authorize == nil) {
+		return fmt.Errorf("agent: tool review requires a store and an authorization function")
+	}
+	if _, err := tool.Registry(config.tools); err != nil {
+		return fmt.Errorf("agent: %w", err)
+	}
+	for _, set := range config.toolsets {
+		if err := validate.NotNil(set, "toolset"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // buildCombinedToolset creates a single toolset from static tools and dynamic toolsets.
@@ -169,7 +164,11 @@ func prepareStructuredOutputFallback(
 // buildReActGraph constructs the ReAct agent graph with nodes and middleware.
 func buildReActGraph(modelFn, toolFn graph.NodeFunc, config reActOptions) (*graph.Graph, error) {
 	// Build graph - MessagesKey is automatically included by graph.New
-	b := graph.New().WithExecutor(graph.NewPregelExecutor().WithMaxSteps(config.maxIterations))
+	b := graph.New()
+	if r := config.review; r != nil {
+		b = graph.New(proposalKey).WithWorkflow(r.Workflow.Name, r.Workflow.Revision).WithCheckpointer(r.Store, "").InterruptBefore("tool")
+	}
+	b.WithExecutor(graph.NewPregelExecutor().WithMaxSteps(config.maxIterations))
 	b.Node("model", modelFn, "tool", graph.END)
 	b.Node("tool", toolFn, "model")
 	b.Start("model")
@@ -189,6 +188,7 @@ func buildReActGraph(modelFn, toolFn graph.NodeFunc, config reActOptions) (*grap
 
 // reActOptions holds configuration for ReAct agents.
 type reActOptions struct {
+	review *ToolReview
 	commonOptions
 	tools    []tool.Tool
 	toolsets []tool.Toolset

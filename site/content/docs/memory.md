@@ -1,38 +1,93 @@
 +++
-title = "Memory"
-description = "Choose a bounded history for recent turns or an embedding index for semantic retrieval."
+title = "Conversation memory"
+description = "Keep earlier turns in order, scope history by session and combine recent messages with semantic matches."
 weight = 110
 [extra]
 group = "Data and state"
-example = "vectorstore"
+example = "conversational_agent"
 +++
 
-## Choose a memory
+## Try two sessions
 
-`memory.NewSimpleMemory(20)` keeps up to twenty messages per session.
-`memory.NewVectorMemory(embedding.NewSimpleEmbedder(64))` uses a local index
-with a lightweight embedder suitable for tests. Use a domain-appropriate
-embedder and consistent dimensions for real retrieval.
+From a checkout, run `go run ./examples/conversational_agent`. A local graph
+remembers Alice in the first session. The second session asks the same question
+and receives no name. No provider or API key is required.
 
-## Recall a conversation
+```text
+first → I'll remember that.
+first → Your name is Alice.
+second → I don't know your name yet.
+```
+
+## Wrap a graph
+
+Create the wrapper once around a graph such as the result of `agent.NewReAct`.
+On each call, authorize the caller, select a nonempty UTF-8 session ID and
+pass only **new human messages**. Serialize turns within each session.
+The same compiled graph can serve different sessions.
 
 ```go
 history := memory.NewSimpleMemory(20)
-if err := history.Store(ctx, sessionID, input); err != nil {
+chat, err := agent.NewConversational(base, history, agent.WithShortTermMessages(6))
+if err != nil {
     return err
 }
-recent, err := history.Recall(ctx, sessionID, memory.RecallFilter{K: 5})
+input := []message.Message{message.NewHumanMessageFromText("What is my name?")}
+answer, err := graph.Last(chat.Run(ctx, input,
+    graph.WithInitialValue(agent.SessionIDKey, sessionID),
+))
 ```
 
-Without a query the newest matching messages come first. Reverse them before
-building a chronological prompt. A vector query ranks by similarity instead.
-Filter by type, time or string metadata. A session ID partitions data. The
-application must authorize each lookup.
+The graph sees the selected history in chronological order followed by the
+new inputs. The wrapper stores those inputs and the last committed AI reply,
+then yields that reply once. It ignores transient progress. A missing reply,
+a chunk or an unresolved tool call cannot complete a conversation. Keep system
+instructions in the wrapped agent's configuration.
 
-## Clear a session
+Recall, execution and storage errors reach the caller. On a storage failure,
+a tool
+may already have run and a backend may have accepted the write. Inspect
+the stored turn and reconcile external effects before retrying.
 
-The built-in vector store supports complete `ScanNamespace` and `ClearNamespace`
-operations. A custom store needs the corresponding method for query-free recall
-or deletion. If it is absent, the operation returns `memory.ErrUnsupportedNamespace`.
-`Sessions` reports sessions observed by this memory instance. Use a checkpointer
-to restore an active graph and its pending work.
+## Choose a history window
+
+`memory.NewSimpleMemory(20)` retains up to twenty messages per session.
+The wrapper uses the five newest by default. Direct `Recall` without a query
+returns the newest matching messages first. It supports type, time and string
+metadata filters. Call `Clear` when an in-process session expires.
+
+For semantic retrieval, use a consistent embedding model for storing and
+querying messages. The following local embedder is intended for tests.
+
+```go
+history := memory.NewVectorMemory(embedding.NewSimpleEmbedder(64))
+defer history.Close()
+chat, err := agent.NewConversational(base, history,
+    agent.WithShortTermMessages(6),
+    agent.WithLongTermMessages(3),
+    agent.WithMinSimilarityScore(0.7),
+)
+```
+
+Vector memory implements `memory.HistoryReader`. This example selects six
+recent messages and up to three semantic matches. It merges by stored ID,
+so overlap counts once and separate messages with identical text survive.
+The wrapper defaults to five semantic matches at a minimum score of 0.5
+when supported. Set either count to zero to disable that selection.
+Requesting semantic history from a memory without `HistoryReader` fails at
+construction. Direct vector `Recall` with a query returns matches by similarity.
+
+## Check storage support
+
+Vector memory uses an in-process index by default. A custom vector store
+must preserve document IDs and string metadata and support scoped search.
+Recent recall requires `ScanNamespace` and clearing requires `ClearNamespace`.
+Unsupported operations return `memory.ErrUnsupportedNamespace`. To use
+a search-only backend, disable recent recall. Semantic lookup needs metadata
+filters, so the Weaviate adapter cannot back this memory. `Sessions` lists IDs observed
+by the current memory instance.
+
+The session marker in each vector record is checked before decoding messages.
+A missing or mismatched marker returns `memory.ErrSessionMismatch`. Protect the
+backing store and authorize every lookup. Use a [checkpoint](@/docs/checkpointing.md)
+to restore an active graph and pending approvals.

@@ -4,7 +4,7 @@ A counter travels across three nodes. Compare the value printed by the workflow 
 node lifecycle events published to the bus. Keep subscribers quick and avoid logging the
 full state.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/observability

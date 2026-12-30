@@ -4,7 +4,7 @@ Compare strings and readers as document sources. The splitter produces overlappi
 chunks and the pipeline indexes them with a mock embedder. Inspect metadata and chunk
 boundaries. Mock scores do not measure relevance.
 
-From the repository root.
+Run from the repository root.
 
 ```sh
 go run ./examples/document_loader

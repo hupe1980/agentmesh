@@ -14,18 +14,19 @@ embedder := embedding.NewSimpleEmbedder(384)
 vectors, err := embedder.EmbedBatch(ctx, []string{"a red box", "a blue bag"})
 ```
 
-Check `err` and verify that each input has a matching vector. The simple
-embedder is useful for deterministic tests and for trying the storage API.
+Check `err` and verify that each input has a matching vector. The local
+embedder hashes text for repeatable tests. Its scores have no semantic meaning.
 Use representative queries and labeled matches to evaluate retrieval quality.
 
 ## Choose a model
 
-The [RAG example](https://github.com/hupe1980/agentmesh/blob/v0.1.0/examples/basic_rag/main.go) uses the OpenAI
+The [RAG example](https://github.com/hupe1980/agentmesh/blob/v0.2.0/examples/basic_rag/main.go) uses the OpenAI
 embedder for document and query text. Provider calls can incur cost and send
 data outside the host. Filter sensitive fields before embedding.
 
 ## Change an index
 
-A vector's coordinates depend on the embedding model. When the model or
-dimensions change, re-embed the source documents into a fresh namespace.
+A vector's coordinates depend on the embedding model. When you change models, re-embed
+the documents. If the dimension changes, create an index with that dimension.
+A namespace inside a fixed-dimension index cannot change the vector size.
 Compare top results on held-out queries before switching readers.

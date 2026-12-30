@@ -1,16 +1,18 @@
-{% set root = get_url(path="/") %}
+{% set root = get_url(path="@/_index.md") %}
 {% set docs_url = get_url(path="@/docs/_index.md") %}
 {% set start = get_url(path="@/docs/getting-started.md") %}
 {% set repo = config.extra.repo %}
 {% set url = current_url | default(value=config.base_url) %}
-{% set title = "AgentMesh — AI agent orchestration for Go" %}
+{% set title = "AgentMesh" %}
 {% set description = config.description %}
 {% if page %}
   {% set title = page.title ~ " · AgentMesh Go documentation" %}
   {% set description = page.description %}
 {% elif section and section.path == "/docs/" %}
-  {% set title = "Documentation · AgentMesh for Go" %}
+  {% set title = "Go agent and workflow guides · AgentMesh documentation" %}
   {% set description = section.description %}
+{% elif section %}
+  {% set title = section.title %}
 {% endif %}
 <!doctype html>
 <html lang="en">
@@ -30,6 +32,8 @@
   <meta property="og:title" content="{{ title }}">
   <meta property="og:description" content="{{ description }}">
   <meta property="og:image" content="{{ get_url(path='preview.png') }}">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="AgentMesh for Go. An order workflow pauses for approval before shipping.">
   <meta name="twitter:card" content="summary_large_image">
   {% if current_url %}
@@ -39,7 +43,19 @@
     {% if page %}
     "@type": "TechArticle",
     "headline": {{ page.title | json_encode | safe }},
-    "isPartOf": {"@type": "WebSite", "name": "AgentMesh", "url": {{ root | json_encode | safe }}},
+    "isPartOf": {"@type": "CollectionPage", "name": "AgentMesh documentation", "url": {{ docs_url | json_encode | safe }}},
+    "mainEntityOfPage": {
+      "@type": "WebPage",
+      "url": {{ url | json_encode | safe }},
+      "breadcrumb": {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {"@type": "ListItem", "position": 1, "name": "AgentMesh", "item": {{ root | json_encode | safe }}},
+          {"@type": "ListItem", "position": 2, "name": "Docs", "item": {{ docs_url | json_encode | safe }}},
+          {"@type": "ListItem", "position": 3, "name": {{ page.title | json_encode | safe }}}
+        ]
+      }
+    },
     {% elif section.path == "/docs/" %}
     "@type": "CollectionPage",
     {% else %}
@@ -48,9 +64,9 @@
     "codeRepository": "{{ repo | safe }}",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "version": "{{ config.extra.version }}",
-    "softwareRequirements": "Go {{ config.extra.minimum_go }} or later",
+    "runtimePlatform": "Go {{ config.extra.minimum_go }} or later",
     {% endif %}
-    "name": {{ title | json_encode | safe }},
+    "name": {% if page %}{{ page.title | json_encode | safe }}{% elif section.path == "/docs/" %}"AgentMesh documentation"{% else %}"AgentMesh"{% endif %},
     "description": {{ description | json_encode | safe }},
     "inLanguage": "en",
     "url": {{ url | json_encode | safe }}
@@ -66,7 +82,7 @@
     <div class="links">
       <a href="{{ docs_url }}"{% if page or section and section.path == "/docs/" %} class="current"{% endif %}>Docs</a>
       <a href="{{ get_url(path='@/docs/resources.md') }}">Examples</a>
-      <a href="{{ repo }}/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="{{ repo }}/blob/{{ config.extra.version }}/CHANGELOG.md">Changelog</a>
     </div>
     <button class="search" aria-label="Search documentation" aria-haspopup="dialog">
       <svg viewBox="0 0 24 24" class="icon"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
@@ -76,7 +92,7 @@
   </nav></header>
   {% block content %}{% endblock %}
   <footer class="wrap"><a class="logo" href="{{ root }}"><img width="26" height="26" alt="" src="{{ get_url(path='mark.svg') }}">AgentMesh</a>
-    <a href="{{ repo }}/blob/main/LICENSE">Apache 2.0</a><a href="{{ config.extra.api }}">Go API ↗</a>
+    <a href="{{ repo }}/blob/{{ config.extra.version }}/LICENSE">Apache 2.0</a><a href="{{ config.extra.api }}">Go API ↗</a>
     <a href="{{ repo }}">GitHub ↗</a><a href="{{ repo }}/issues">Issues ↗</a>
   </footer>
   <dialog id="doc-search" aria-label="Search documentation" data-index="{{ get_url(path='search_index.en.json') }}">

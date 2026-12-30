@@ -113,37 +113,7 @@ func TestPineconeVectorStore_Namespaces(t *testing.T) {
 
 	store := createPineconeStore(t, ctx)
 	defer store.Close()
-
-	docs := []vectorstore.Document{
-		{
-			ID:        "ns-doc1",
-			Content:   "Namespaced document",
-			Embedding: make([]float32, 1536),
-			Metadata:  map[string]any{"test": true},
-		},
-	}
-	docs[0].Embedding[0] = 0.5
-
-	// Add to namespace via AddOptions
-	err := store.Add(ctx, docs, func(o *vectorstore.AddOptions) {
-		o.Namespace = "test-namespace"
-	})
-	require.NoError(t, err)
-
-	time.Sleep(2 * time.Second)
-
-	queryVec := make([]float32, 1536)
-	queryVec[0] = 0.5
-
-	results, err := store.Search(ctx, queryVec, vectorstore.SearchOptions{
-		K:         5,
-		Namespace: "test-namespace",
-	})
-	require.NoError(t, err)
-	assert.GreaterOrEqual(t, len(results), 1)
-
-	err = store.Delete(ctx, []string{"ns-doc1"}, "test-namespace")
-	require.NoError(t, err)
+	checkRemoteNamespaces(t, ctx, store, 1536)
 }
 
 // TestPineconeVectorStore_IndexOperations tests index management.
