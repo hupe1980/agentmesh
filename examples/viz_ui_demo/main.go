@@ -10,11 +10,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/agent"
-	"github.com/hupe1980/agentmesh/pkg/checkpoint"
-	"github.com/hupe1980/agentmesh/pkg/model/openai"
-	"github.com/hupe1980/agentmesh/pkg/tool"
-	"github.com/hupe1980/agentmesh/pkg/viz"
+	"github.com/hupe1980/agentmesh/agent"
+	"github.com/hupe1980/agentmesh/checkpoint"
+	"github.com/hupe1980/agentmesh/model/openai"
+	"github.com/hupe1980/agentmesh/tool"
+	"github.com/hupe1980/agentmesh/viz"
 )
 
 // Example demonstrating the new Viz UI with real-time features
@@ -59,7 +59,7 @@ func main() {
 
 	// Create viz server
 	server, err := viz.NewServer(viz.Config{
-		Addr:            ":8080",
+		Addr:            "127.0.0.1:8080",
 		EventBufferSize: 10000,
 		Checkpointer:    checkpoint.NewInMemoryCheckpointer(),
 	})
@@ -106,7 +106,7 @@ func main() {
 	fmt.Println("  📈 Performance metrics and bottlenecks")
 	fmt.Println("")
 	fmt.Println("🌐 Open your browser:")
-	fmt.Println("   http://localhost:8080")
+	fmt.Println("   http://127.0.0.1:8080")
 	fmt.Println("")
 
 	// Start server
@@ -149,7 +149,7 @@ func main() {
 
 	fmt.Println("✨ Demo runs completed!")
 	fmt.Println("")
-	fmt.Println("📊 Explore the UI at: http://localhost:8080")
+	fmt.Println("📊 Explore the UI at: http://127.0.0.1:8080")
 	fmt.Println("   • Click on runs to see details")
 	fmt.Println("   • Watch real-time events")
 	fmt.Println("   • Check analytics tab for costs")

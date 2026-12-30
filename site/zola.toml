@@ -1,0 +1,26 @@
+base_url = "https://hupe1980.github.io/agentmesh"
+title = "AgentMesh"
+description = "Build Go agents with typed tools, parallel workflows and human approval. Run a complete example locally, then add a model provider and durable checkpoints."
+default_language = "en"
+build_search_index = true
+generate_sitemap = true
+minify_html = false
+
+[markdown]
+insert_anchor_links = "right"
+external_links_no_referrer = true
+
+[markdown.highlighting]
+theme = "github-dark"
+
+[search]
+index_format = "fuse_json"
+include_title = true
+include_description = true
+include_content = true
+
+[extra]
+version = "v0.1.0"
+minimum_go = "1.26.10"
+repo = "https://github.com/hupe1980/agentmesh"
+api = "https://pkg.go.dev/github.com/hupe1980/agentmesh"

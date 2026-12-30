@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/tool/docker"
+	"github.com/hupe1980/agentmesh/tool/docker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

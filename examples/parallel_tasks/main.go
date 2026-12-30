@@ -1,20 +1,4 @@
-// Package main demonstrates parallel execution patterns with graph.
-// This example shows how to:
-//   - Execute independent tasks concurrently for improved performance
-//   - Use ListKey to accumulate action history
-//   - Control concurrency limits with WithMaxConcurrency option
-//   - Implement fan-out (one node -> many nodes) and fan-in (many nodes -> one node) patterns
-//
-// Key concepts:
-//   - Pregel BSP execution: Independent nodes in the same superstep run in parallel
-//   - Synchronization: All parallel nodes complete before the merge node executes
-//
-// Comparison with old API:
-//   Old API: 65 lines of setup code
-//   New API: 45 lines (30% reduction)
-//
-// Run: go run main.go
-
+// Package main demonstrates parallel fan-out and a barrier before the join.
 package main
 
 import (
@@ -22,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	"github.com/hupe1980/agentmesh/pkg/message"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
 )
 
 // Define typed keys at package level
@@ -35,7 +19,7 @@ var (
 )
 
 func main() {
-	fmt.Println("=== Parallel Tasks Example (graph2) ===")
+	fmt.Println("=== Parallel Tasks Example ===")
 	fmt.Println("Demonstrates concurrent execution with result aggregation")
 	fmt.Println()
 
@@ -119,5 +103,4 @@ func main() {
 
 	fmt.Println()
 	fmt.Printf("Execution completed in %s\n", elapsed)
-	fmt.Println("  (Note: Parallel execution is ~2x faster than sequential)")
 }

@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+  "filesystem_escape",
+  "memory_bomb",
+  "network_attempt",
+  "non_deterministic",
+  "simple_math",
+  "timeout_bomb",
+]
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1

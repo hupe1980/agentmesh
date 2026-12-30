@@ -1,26 +1,17 @@
 # syntax=docker/dockerfile:1
-FROM mcr.microsoft.com/devcontainers/go:1-1.24-bookworm
+FROM mcr.microsoft.com/devcontainers/go:1-1.27-bookworm
 
 ARG JUST_VERSION=1.35.0
-ARG JEKYLL_VERSION=4.3.3
-ARG BUNDLER_VERSION=2.5.14
 
 ENV GOPATH=/go
 ENV PATH=/go/bin:${PATH}
 
-# Install dependencies and Jekyll
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        unzip \
-        ruby-full \
-        build-essential \
-        zlib1g-dev \
-    && echo 'gem: --no-document' >> /etc/gemrc \
-    && gem install bundler -v ${BUNDLER_VERSION} \
-    && gem install jekyll -v ${JEKYLL_VERSION} \
+    && apt-get install -y --no-install-recommends ca-certificates curl unzip build-essential \
     && rm -rf /var/lib/apt/lists/*
+
+COPY scripts/install-zola.sh /tmp/install-zola.sh
+RUN bash /tmp/install-zola.sh && zola --version
 
 # Install just
 RUN ARCH="$(dpkg --print-architecture)" \

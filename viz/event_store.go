@@ -1,0 +1,246 @@
+package viz
+
+import (
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// EventType represents the type of execution event
+type EventType string
+
+// Event type constants
+const (
+	// EventNodeStart indicates a node has started execution
+	EventNodeStart EventType = "node_start"
+	// EventNodeComplete indicates a node completed successfully
+	EventNodeComplete EventType = "node_complete"
+	// EventNodeError indicates a node execution failed
+	EventNodeError EventType = "node_error"
+	// EventStepStart indicates a step has started
+	EventStepStart EventType = "step_start"
+	// EventStepEnd indicates a step has ended
+	EventStepEnd EventType = "step_end"
+	// EventStateUpdate indicates state was updated
+	EventStateUpdate EventType = "state_update"
+	// EventCheckpoint indicates a checkpoint was saved
+	EventCheckpoint EventType = "checkpoint"
+	// EventInterrupt indicates execution was interrupted
+	EventInterrupt EventType = "interrupt"
+)
+
+// RunEvents is an insertion-ordered snapshot of a run's retained events.
+type RunEvents struct {
+	RunID     string           `json:"id"`
+	Events    []ExecutionEvent `json:"events"`
+	StartTime time.Time        `json:"start_time"`
+	EndTime   *time.Time       `json:"end_time,omitempty"`
+	Status    RunStatus        `json:"status"`
+
+	GraphID string `json:"graph_id,omitempty"`
+}
+
+// Only internal records use wrapped storage. Reads return a contiguous copy.
+type eventRing struct {
+	RunEvents
+	head int
+}
+
+func (r *eventRing) snapshot() *RunEvents {
+	out := r.RunEvents
+	out.Events = make([]ExecutionEvent, len(r.Events))
+	n := copy(out.Events, r.Events[r.head:])
+	copy(out.Events[n:], r.Events[:r.head])
+	if r.EndTime != nil {
+		end := *r.EndTime
+		out.EndTime = &end
+	}
+	return &out
+}
+
+// EventStore stores execution events in memory with a circular buffer
+type EventStore struct {
+	mu      sync.RWMutex
+	runs    map[string]*eventRing
+	maxSize int
+}
+
+// NewEventStore creates a new event store
+func NewEventStore(maxSize int) *EventStore {
+	return &EventStore{
+		runs:    make(map[string]*eventRing),
+		maxSize: maxSize,
+	}
+}
+
+// InitRun associates graph metadata with a run before the first event.
+func (es *EventStore) InitRun(runID, graphID string) {
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	es.ensureRun(runID, graphID)
+}
+
+func (es *EventStore) ensureRun(id, graph string) *eventRing {
+	run := es.runs[id]
+	if run == nil {
+		run = &eventRing{RunEvents: RunEvents{RunID: id, GraphID: graph, Status: StatusRunning}}
+		es.runs[id] = run
+	}
+	return run
+}
+
+// Append retains the newest events and keeps status even with zero capacity.
+func (es *EventStore) Append(event ExecutionEvent) error {
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	run := es.ensureRun(event.RunID, "")
+	if run.StartTime.IsZero() {
+		run.StartTime = event.Timestamp
+	}
+	switch {
+	case len(run.Events) < es.maxSize:
+		run.Events = append(run.Events, event)
+	case es.maxSize > 0:
+		run.Events[run.head] = event
+		run.head = (run.head + 1) % es.maxSize
+	}
+
+	// Update run status based on event type
+	switch event.Type {
+	case EventNodeComplete:
+		if event.Payload.Error != "" {
+			run.Status = StatusFailed
+			now := time.Now()
+			run.EndTime = &now
+		}
+	case EventNodeError, EventGraphError:
+		run.Status = StatusFailed
+		now := time.Now()
+		run.EndTime = &now
+	case EventGraphComplete:
+		run.Status = StatusCompleted
+		now := time.Now()
+		run.EndTime = &now
+	}
+
+	return nil
+}
+
+// GetEvents retrieves events for a specific run starting from a superstep
+func (es *EventStore) GetEvents(runID string, fromStep int64) ([]ExecutionEvent, error) {
+	es.mu.RLock()
+	defer es.mu.RUnlock()
+
+	run, exists := es.runs[runID]
+	if !exists {
+		return nil, fmt.Errorf("run not found: %s", runID)
+	}
+
+	filtered := make([]ExecutionEvent, 0, len(run.Events))
+	for i := range run.Events {
+		event := run.Events[(run.head+i)%len(run.Events)]
+		if int64(event.Superstep) >= fromStep {
+			filtered = append(filtered, event)
+		}
+	}
+	return filtered, nil
+}
+
+// Query returns a page of matching retained events in stable timestamp order.
+func (es *EventStore) Query(runID string, filter EventFilter) ([]ExecutionEvent, error) {
+	events, _, err := es.page(runID, filter)
+	return events, err
+}
+
+func (es *EventStore) page(runID string, filter EventFilter) ([]ExecutionEvent, int, error) {
+	if filter.Offset < 0 || filter.Limit < 0 {
+		return nil, 0, fmt.Errorf("negative event pagination")
+	}
+	run, err := es.GetRun(runID)
+	if err != nil {
+		return nil, 0, err
+	}
+	term := strings.ToLower(filter.SearchText)
+	filtered := slices.DeleteFunc(run.Events, func(e ExecutionEvent) bool {
+		return !filter.matches(e, term)
+	})
+	// Sort by timestamp
+	sort.SliceStable(filtered, func(i, j int) bool {
+		return filtered[i].Timestamp.Before(filtered[j].Timestamp)
+	})
+
+	total := len(filtered)
+	filtered = filtered[min(total, filter.Offset):]
+	if filter.Limit > 0 && filter.Limit < len(filtered) {
+		filtered = filtered[:filter.Limit]
+	}
+	return filtered, total, nil
+}
+
+func (f EventFilter) matches(e ExecutionEvent, term string) bool {
+	if len(f.Types) > 0 && !slices.Contains(f.Types, e.Type) || len(f.Nodes) > 0 && !slices.Contains(f.Nodes, e.Node) {
+		return false
+	}
+	if f.StartTime != nil && e.Timestamp.Before(*f.StartTime) || f.EndTime != nil && e.Timestamp.After(*f.EndTime) {
+		return false
+	}
+	return term == "" || strings.Contains(strings.ToLower(e.Node), term) ||
+		strings.Contains(strings.ToLower(string(e.Type)), term) || strings.Contains(strings.ToLower(e.Payload.Error), term)
+}
+
+// GetRun retrieves run metadata
+func (es *EventStore) GetRun(runID string) (*RunEvents, error) {
+	es.mu.RLock()
+	defer es.mu.RUnlock()
+
+	run, exists := es.runs[runID]
+	if !exists {
+		return nil, fmt.Errorf("run not found: %s", runID)
+	}
+
+	return run.snapshot(), nil
+}
+
+// GetRuns retrieves all runs
+func (es *EventStore) GetRuns() []*RunEvents {
+	es.mu.RLock()
+	defer es.mu.RUnlock()
+
+	runs := make([]*RunEvents, 0, len(es.runs))
+	for _, run := range es.runs {
+		runs = append(runs, run.snapshot())
+	}
+
+	return runs
+}
+
+// UpdateRunStatus updates the status of a run
+func (es *EventStore) UpdateRunStatus(runID string, status RunStatus) error {
+	es.mu.Lock()
+	defer es.mu.Unlock()
+
+	run, exists := es.runs[runID]
+	if !exists {
+		return fmt.Errorf("run not found: %s", runID)
+	}
+
+	run.Status = status
+	if status == StatusCompleted || status == StatusFailed {
+		now := time.Now()
+		run.EndTime = &now
+	}
+
+	return nil
+}
+
+// Clear removes all events for a run
+func (es *EventStore) Clear(runID string) error {
+	es.mu.Lock()
+	defer es.mu.Unlock()
+
+	delete(es.runs, runID)
+	return nil
+}

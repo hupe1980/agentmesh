@@ -1,44 +1,13 @@
-# Middleware Example
+# Compose execution middleware
 
-This example demonstrates the middleware system for graph, model, and tool execution.
+Compare the model and tool chains. Wrapping order decides which calls reach counters,
+caches and rate limits. The example constructs several middleware options locally. Put
+authorization before any cache shared by callers.
 
-## Features Demonstrated
+From the repository root.
 
-### Graph Middleware
-- **Logging**: Logs graph execution start, completion, and errors
-- **Events**: Publishes execution events to event bus
-- **Visualization**: Integrates with viz server for real-time monitoring
-
-### Model Middleware
-- **Caching**: Caches model responses to reduce API calls
-- **Retry**: Retries failed calls with exponential backoff
-- **Rate Limiting**: Prevents quota exhaustion
-- **Token Counting**: Tracks token usage for cost monitoring
-
-### Tool Middleware
-- **Caching**: Caches tool results for deterministic tools
-- **Timeout**: Enforces execution timeouts
-- **Circuit Breaker**: Prevents cascading failures
-- **Audit**: Logs all tool executions for compliance
-
-## Running the Example
-
-```bash
-go run main.go
+```sh
+go run ./examples/middleware
 ```
 
-## Architecture
-
-The middleware system uses a layered approach:
-
-```
-Agent
-  ├─ Graph Middleware (logging, events, viz)
-  │   └─ Graph Executor
-  │       ├─ Model Middleware (cache, retry, rate limit, tokens)
-  │       │   └─ Model Executor
-  │       └─ Tool Middleware (cache, timeout, circuit breaker, audit)
-  │           └─ Tool Executor
-  ```
-
-Each layer can have multiple middleware composed together using the Chain function.
+[Source](main.go) · [Guide](../../site/content/docs/middleware.md)

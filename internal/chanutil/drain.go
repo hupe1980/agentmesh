@@ -28,7 +28,6 @@ import "context"
 //	    }
 //	}
 func DrainUntilClosed[T any](ch <-chan T) {
-	//nolint:revive // Empty loop body is intentional - draining channel to unblock sender
 	for range ch {
 		// Discard all remaining values to unblock sender
 	}

@@ -42,7 +42,7 @@ func TestRun(t *testing.T) {
 			panic(nil)
 		})
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "panic recovered: panic called with nil argument")
+		assert.Contains(t, err.Error(), "panic called with nil argument")
 	})
 }
 

@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/hupe1980/agentmesh/pkg/graph"
+	"github.com/hupe1980/agentmesh/graph"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -182,15 +182,13 @@ func TestGraphValidation_DuplicateNodeNames(t *testing.T) {
 		return graph.To(graph.END)
 	}, graph.END)
 
-	// Adding same node name again should overwrite or error
+	// Reject ambiguous registrations even if the functions differ.
 	g.Node("node", func(ctx context.Context, scope graph.Scope) (*graph.Command, error) {
 		return graph.Set(resultKey, "duplicate").End()
 	}, graph.END)
 
 	g.Start("node")
 
-	// Should still build (last definition wins)
-	compiled, err := g.Build()
-	require.NoError(t, err)
-	require.NotNil(t, compiled)
+	_, err := g.Build()
+	require.ErrorContains(t, err, "duplicate node")
 }

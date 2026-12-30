@@ -4,11 +4,11 @@ import (
 	"context"
 	"log"
 
-	"github.com/hupe1980/agentmesh/pkg/agent"
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	"github.com/hupe1980/agentmesh/pkg/message"
-	"github.com/hupe1980/agentmesh/pkg/model/openai"
-	a2atool "github.com/hupe1980/agentmesh/pkg/tool/a2a"
+	"github.com/hupe1980/agentmesh/agent"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
+	"github.com/hupe1980/agentmesh/model/openai"
+	a2atool "github.com/hupe1980/agentmesh/tool/a2a"
 )
 
 func main() {
@@ -18,7 +18,7 @@ func main() {
 	// Replace with your actual A2A agent URL
 	remoteAgentTool, err := a2atool.NewTool(
 		ctx,
-		"http://localhost:9001",
+		"http://127.0.0.1:9001",
 		"react",
 		a2atool.WithName("remote_agent"),
 		a2atool.WithDescription("Call a remote A2A agent for additional processing"),

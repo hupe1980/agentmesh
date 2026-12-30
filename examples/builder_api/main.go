@@ -1,9 +1,4 @@
-// This is a port of the builder_api example showing the simplified API.
-//
-// Comparison:
-//
-//	Old API: 33 lines of setup code
-//	New API: 8 lines of setup code (76% reduction)
+// Package main builds a graph with typed keys and conditional routing.
 package main
 
 import (
@@ -11,11 +6,9 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/hupe1980/agentmesh/pkg/graph"
+	"github.com/hupe1980/agentmesh/graph"
 )
 
-// Define typed state keys at package level for type-safe access
-// Note: graph2 keys are simpler - no need for separate registration
 var (
 	AnalysisKey = graph.NewKey[string]("analysis")
 	ScoreKey    = graph.NewKey[float64]("score")

@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/embedding"
-	"github.com/hupe1980/agentmesh/pkg/vectorstore"
-	vsqdrant "github.com/hupe1980/agentmesh/pkg/vectorstore/qdrant"
+	"github.com/hupe1980/agentmesh/embedding"
+	"github.com/hupe1980/agentmesh/vectorstore"
+	vsqdrant "github.com/hupe1980/agentmesh/vectorstore/qdrant"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go/modules/qdrant"

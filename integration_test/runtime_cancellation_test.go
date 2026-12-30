@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/pregel"
+	"github.com/hupe1980/agentmesh/pregel"
 )
 
 type cancelState struct{}

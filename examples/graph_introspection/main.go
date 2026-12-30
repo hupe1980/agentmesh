@@ -4,13 +4,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
-	"runtime"
 
-	"github.com/hupe1980/agentmesh/pkg/graph"
+	"github.com/hupe1980/agentmesh/graph"
 )
 
 // Helper function to repeat strings
@@ -31,6 +30,8 @@ var (
 )
 
 func main() {
+	output := flag.String("output", "", "optional path for the Mermaid diagram")
+	flag.Parse()
 	// Build a complex graph with conditional routing
 	g := graph.New(validKey, priorityKey, processedKey, completeKey)
 
@@ -138,21 +139,11 @@ func main() {
 	fmt.Println(repeatString("-", 80))
 	flowchart := compiled.MermaidFlowchart("TD")
 
-	// Save to .mmd file
-	_, filename, _, ok := runtime.Caller(0)
-	if !ok {
-		log.Printf("Failed to get current file path")
-		return
-	}
-	exampleDir := filepath.Dir(filename)
-	outputFile := filepath.Join(exampleDir, "graph.mmd")
-
-	if err := os.WriteFile(outputFile, []byte(flowchart), 0644); err != nil {
-		log.Printf("Failed to save flowchart: %v", err)
-	} else {
-		fmt.Printf("✓ Flowchart saved to: %s\n", outputFile)
-		fmt.Println("\nFlowchart preview:")
-		fmt.Println(flowchart)
+	fmt.Println(flowchart)
+	if *output != "" {
+		if err := os.WriteFile(*output, []byte(flowchart), 0600); err != nil {
+			log.Fatal(err)
+		}
 	}
 
 	fmt.Println("\n" + repeatString("=", 80))

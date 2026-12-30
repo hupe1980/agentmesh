@@ -4,15 +4,9 @@
     "dockerfile": "Dockerfile",
     "context": ".."
   },
-  "secrets": {
-    "OPENAI_API_KEY": {
-      "description": "The API key for accessing OpenAI services"
-    }
-  },
   "remoteUser": "vscode",
   "containerEnv": {
-    "GOPATH": "/go",
-    "OPENAI_API_KEY": "${localEnv:OPENAI_API_KEY}"
+    "GOPATH": "/go"
   },
   "customizations": {
     "vscode": {
@@ -40,5 +34,9 @@
       ]
     }
   },
-  "postCreateCommand": "go mod tidy"
+  "postCreateCommand": "go mod download",
+  "features": {
+    "ghcr.io/devcontainers/features/rust:1": {},
+    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {}
+  }
 }

@@ -20,10 +20,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/agent"
-	"github.com/hupe1980/agentmesh/pkg/message"
-	"github.com/hupe1980/agentmesh/pkg/model/openai"
-	"github.com/hupe1980/agentmesh/pkg/tool/docker"
+	"github.com/hupe1980/agentmesh/agent"
+	"github.com/hupe1980/agentmesh/message"
+	"github.com/hupe1980/agentmesh/model/openai"
+	"github.com/hupe1980/agentmesh/tool/docker"
 )
 
 func main() {

@@ -16,9 +16,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/hupe1980/agentmesh/pkg/message"
-	"github.com/hupe1980/agentmesh/pkg/model"
-	"github.com/hupe1980/agentmesh/pkg/model/openai"
+	"github.com/hupe1980/agentmesh/message"
+	"github.com/hupe1980/agentmesh/model"
+	"github.com/hupe1980/agentmesh/model/openai"
 )
 
 func main() {

@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/hupe1980/agentmesh/pkg/checkpoint"
-	"github.com/hupe1980/agentmesh/pkg/graph"
+	"github.com/hupe1980/agentmesh/checkpoint"
+	"github.com/hupe1980/agentmesh/graph"
 )
 
 var counterKey = graph.NewKey[int]("counter")

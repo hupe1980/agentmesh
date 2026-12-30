@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/hupe1980/agentmesh/pkg/graph"
+	"github.com/hupe1980/agentmesh/graph"
 )
 
 // Use ListKey for message history
-var messagesKey = graph.NewListKey[string]("messages")
+var messagesKey = graph.NewListKey[string]("transcript")
 
 func main() {
 	ctx := context.Background()

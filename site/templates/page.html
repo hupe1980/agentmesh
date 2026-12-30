@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block content %}
+{% set guides = get_section(path="docs/_index.md") %}
+{% if page %}{% set doc = page %}{% else %}{% set doc = guides %}{% endif %}
+<main class="wrap library" id="main">
+  <nav class="book" aria-label="Documentation">
+    <details open>
+      <summary>Browse guides</summary>
+      <a href="{{ guides.permalink }}"{% if not page %} aria-current="page"{% endif %}>Overview</a>
+      {% set_global group = "" %}
+      {% for entry in guides.pages %}
+        {% if group != entry.extra.group %}{% set_global group = entry.extra.group %}<h2>{{ group }}</h2>{% endif %}
+        <a href="{{ entry.permalink }}"{% if entry.permalink == doc.permalink %} aria-current="page"{% endif %}>{{ entry.title }}</a>
+      {% endfor %}
+    </details>
+  </nav>
+  <article>
+    <div class="crumb"><a href="{{ docs_url }}">Docs</a><span>/</span>{% if page %}{{ page.extra.group }}{% else %}Overview{% endif %}</div>
+    <h1>{{ doc.title }}</h1>
+    <p class="lede">{{ doc.description }}</p>
+    {% if not page %}<a class="btn primary" href="{{ start }}">First tool call →</a>{% endif %}
+    <div class="prose">{{ doc.content | safe }}</div>
+    <div class="article-links">
+      {% if page %}<a href="{{ repo }}/tree/main/examples/{{ page.extra.example }}/">Example source ↗</a>{% endif %}
+      <a href="{{ repo }}/edit/main/site/content/{{ doc.relative_path }}">Edit this page ↗</a>
+    </div>
+    {% if page %}<nav class="turn" aria-label="Adjacent guides">
+      {% if page.lower %}<a href="{{ page.lower.permalink }}">← {{ page.lower.title }}</a>{% endif %}
+      {% if page.higher %}<a href="{{ page.higher.permalink }}">{{ page.higher.title }} →</a>{% endif %}
+    </nav>{% endif %}
+  </article>
+  <nav class="toc" aria-label="On this page">
+    <h2>On this page</h2>
+    {% for heading in doc.toc %}<a href="#{{ heading.id }}">{{ heading.title }}</a>{% endfor %}
+    <a class="api" href="{{ config.extra.api }}">Go API ↗</a>
+  </nav>
+</main>
+{% endblock %}

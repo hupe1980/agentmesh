@@ -12,8 +12,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/hupe1980/agentmesh/pkg/checkpoint"
-	"github.com/hupe1980/agentmesh/pkg/graph"
+	"github.com/hupe1980/agentmesh/checkpoint"
+	"github.com/hupe1980/agentmesh/graph"
 )
 
 var (
@@ -71,34 +71,19 @@ func main() {
 
 	// First run - will pause at the interrupt point
 	fmt.Println("--- First Run (will pause for input) ---")
-	for _, err := range compiled.Run(ctx, nil, graph.WithRunID(runID)) {
-		if err != nil {
-			var intErr *graph.InterruptError
-			if errors.As(err, &intErr) {
-				fmt.Printf("\n  ⏸️  Paused before: %s\n", intErr.NodeName)
-				fmt.Println("     Checkpoint saved automatically")
-				break
-			}
-			log.Fatal(err)
-		}
+	_, err = graph.Collect(compiled.Run(ctx, nil))
+	var pause *graph.InterruptError
+	if !errors.As(err, &pause) {
+		log.Fatalf("expected a review request, got %v", err)
 	}
+	fmt.Printf("  Paused before %s\n", pause.NodeName)
 
 	// Simulate human providing input
 	fmt.Println("\n  [Human provides answer: 'Paris']")
 
-	// Load checkpoint and resume with human input
-	fmt.Println("\n--- Resuming with Human Input ---")
-
-	// Load the saved checkpoint
-	savedCheckpoint, err := checkpointer.Load(ctx, runID)
-	if err != nil {
-		log.Fatalf("Failed to load checkpoint: %v", err)
-	}
-
-	// Resume execution with WithResumeValue - sets state and auto-approves
+	// Bind the answer to the question the user actually saw.
 	for _, err := range compiled.Resume(ctx, runID,
-		graph.WithCheckpoint(savedCheckpoint),
-		graph.WithResumeValue("wait_for_answer", answerKey.Name(), "Paris"),
+		graph.WithResumeValue(pause.PauseID, "wait_for_answer", answerKey.Name(), "Paris"),
 	) {
 		if err != nil {
 			log.Fatal(err)
@@ -111,6 +96,5 @@ func main() {
 	fmt.Println("    1. InterruptBefore(node) - pause before a node")
 	fmt.Println("    2. Checkpoint saved automatically")
 	fmt.Println("    3. Resume(ctx, runID, opts...) - resume with options")
-	fmt.Println("    4. WithResumeValue(node, key, value) - inject input & auto-approve")
-	fmt.Println("    5. WithCheckpoint(cp) - resume from specific checkpoint")
+	fmt.Println("    4. WithResumeValue(pauseID, node, key, value) - inject input & auto-approve")
 }

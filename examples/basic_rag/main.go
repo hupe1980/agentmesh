@@ -16,13 +16,13 @@ import (
 	"os"
 	"strings"
 
-	"github.com/hupe1980/agentmesh/pkg/agent"
-	embeddingOpenAI "github.com/hupe1980/agentmesh/pkg/embedding/openai"
-	"github.com/hupe1980/agentmesh/pkg/message"
-	"github.com/hupe1980/agentmesh/pkg/model/openai"
-	"github.com/hupe1980/agentmesh/pkg/retrieval"
-	"github.com/hupe1980/agentmesh/pkg/vectorstore"
-	vsmemory "github.com/hupe1980/agentmesh/pkg/vectorstore/memory"
+	"github.com/hupe1980/agentmesh/agent"
+	embeddingOpenAI "github.com/hupe1980/agentmesh/embedding/openai"
+	"github.com/hupe1980/agentmesh/message"
+	"github.com/hupe1980/agentmesh/model/openai"
+	"github.com/hupe1980/agentmesh/retrieval"
+	"github.com/hupe1980/agentmesh/vectorstore"
+	vsmemory "github.com/hupe1980/agentmesh/vectorstore/memory"
 )
 
 func main() {
@@ -53,8 +53,8 @@ func run() error {
 	// Step 2: Add knowledge documents
 	documents := []string{
 		"AgentMesh is a Go framework for building AI agents using a graph-based execution model.",
-		"The framework uses Pregel's Bulk Synchronous Parallel (BSP) model for deterministic execution.",
-		"The BSP model was chosen because it provides deterministic execution order, making agent behavior predictable and debuggable. It also enables efficient parallel processing while maintaining clear synchronization points.",
+		"The framework uses bulk synchronous parallel (BSP) rounds.",
+		"Siblings can finish in any order. The graph merges their writes by node name at the end of each round.",
 		"Checkpointing in AgentMesh enables time-travel debugging and state persistence.",
 		"Tools in AgentMesh allow agents to interact with external systems like APIs and databases.",
 		"The message system supports multi-modal content including text, images, and tool calls.",

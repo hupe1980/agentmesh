@@ -7,10 +7,10 @@ import (
 	"os"
 	"strings"
 
-	"github.com/hupe1980/agentmesh/pkg/agent"
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	"github.com/hupe1980/agentmesh/pkg/message"
-	"github.com/hupe1980/agentmesh/pkg/model/openai"
+	"github.com/hupe1980/agentmesh/agent"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
+	"github.com/hupe1980/agentmesh/model/openai"
 )
 
 // This example demonstrates the ReAct agent with reflection capabilities.

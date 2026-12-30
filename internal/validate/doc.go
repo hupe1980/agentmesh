@@ -73,7 +73,7 @@
 //
 // # Testing
 //
-// The package has 100% test coverage with tests for:
+// Tests cover the following cases.
 //   - Pointer types (nil and non-nil)
 //   - Interface types (nil and non-nil underlying values)
 //   - String validation (empty and non-empty)

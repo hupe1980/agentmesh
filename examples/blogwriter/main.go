@@ -23,10 +23,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/agent"
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	"github.com/hupe1980/agentmesh/pkg/message"
-	"github.com/hupe1980/agentmesh/pkg/model/openai"
+	"github.com/hupe1980/agentmesh/agent"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
+	"github.com/hupe1980/agentmesh/model/openai"
 )
 
 func main() {
@@ -121,7 +121,6 @@ func createBlogWriter() (*graph.Graph, error) {
 			editorAgent),
 		agent.WithInstructions(supervisorPrompt),
 		agent.WithMaxIterations(15),
-		agent.WithWorkerRetries(2),
 		agent.WithNodeMiddleware(progressMiddleware()),
 	)
 }

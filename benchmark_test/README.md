@@ -1,48 +1,13 @@
-# Benchmark Tests
+# Benchmarks
 
-Performance benchmarks for AgentMesh core operations.
+Run from the module root. The SQLite fixture requires cgo.
 
-## Running Benchmarks
-
-```bash
-# Run all benchmarks
-go test -bench=. ./benchmark_test/...
-
-# Run specific benchmark
-go test -bench=BenchmarkGraph_SimpleExecution ./benchmark_test/...
-
-# With memory allocations
-go test -bench=. -benchmem ./benchmark_test/...
+```sh
+go test -run '^$' -bench '^BenchmarkGraph_(Build|PrebuiltExecution|ParallelNodes)$' -benchmem -count=5 ./benchmark_test
+go test -run '^$' -bench '^BenchmarkApprovalQueue$' -benchmem -benchtime=3x ./benchmark_test
 ```
 
-## Benchmark Coverage
-
-### Graph Execution
-- `BenchmarkGraph_SimpleExecution` - Single node execution
-- `BenchmarkGraph_LinearChain` - Chain of N nodes
-- `BenchmarkGraph_Build` - Graph compilation
-- `BenchmarkGraph_ParallelNodes` - Parallel node execution
-- `BenchmarkGraph_MessageExecution` - Message-based execution
-- `BenchmarkGraph_MessageChain` - Chained message processing
-- `BenchmarkGraph_PrebuiltExecution` - Pre-compiled graph execution
-- `BenchmarkGraph_PrebuiltMessageExecution` - Pre-compiled message execution
-
-## Performance Characteristics
-
-**Graph Execution:**
-- Linear scaling with graph depth
-- Compilation is fast and done once
-- Pre-built graphs have lower per-execution overhead
-
-## Comparing with Previous Results
-
-To track performance regressions:
-
-```bash
-# Save baseline
-go test -bench=. ./benchmark_test/... > baseline.txt
-
-# Compare after changes
-go test -bench=. ./benchmark_test/... > current.txt
-benchstat baseline.txt current.txt
-```
+Graph benchmarks separate construction from repeated execution. The queue
+benchmark returns ten reviews from 1,000 or 100,000 runs in an in-memory SQLite
+database. Setup is outside the timed loop. These measurements exclude provider
+and network latency. Compare runs on the same host and Go toolchain.

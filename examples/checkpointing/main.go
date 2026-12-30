@@ -12,8 +12,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/hupe1980/agentmesh/pkg/checkpoint"
-	"github.com/hupe1980/agentmesh/pkg/graph"
+	"github.com/hupe1980/agentmesh/checkpoint"
+	"github.com/hupe1980/agentmesh/graph"
 )
 
 // State keys for tracking workflow progress
@@ -120,6 +120,7 @@ func resumeFromCheckpointExample(ctx context.Context) {
 			"data":   "partial-data",
 		},
 		CompletedNodes: []string{"init", "process"},
+		NextNodes:      []string{"validate"}, Committed: true,
 	}
 	if err := checkpointer.Save(ctx, partialCheckpoint); err != nil {
 		log.Fatalf("Failed to save partial checkpoint: %v", err)
@@ -172,7 +173,7 @@ func resumeFromCheckpointExample(ctx context.Context) {
 
 	// Resume execution from checkpoint
 	fmt.Println("\n  Resuming from checkpoint...")
-	for _, err := range compiled.Resume(ctx, "resume-run-001", graph.WithCheckpoint(cp)) {
+	for _, err := range compiled.Resume(ctx, "resume-run-001") {
 		if err != nil {
 			log.Fatalf("Error: %v", err)
 		}

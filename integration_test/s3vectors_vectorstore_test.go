@@ -8,9 +8,9 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	awss3vectors "github.com/aws/aws-sdk-go-v2/service/s3vectors"
-	"github.com/hupe1980/agentmesh/pkg/embedding"
-	"github.com/hupe1980/agentmesh/pkg/vectorstore"
-	"github.com/hupe1980/agentmesh/pkg/vectorstore/s3vectors"
+	"github.com/hupe1980/agentmesh/embedding"
+	"github.com/hupe1980/agentmesh/vectorstore"
+	"github.com/hupe1980/agentmesh/vectorstore/s3vectors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

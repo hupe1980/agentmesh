@@ -3,8 +3,8 @@ package integration_test
 import (
 	"context"
 
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	"github.com/hupe1980/agentmesh/pkg/message"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
 )
 
 // Common keys used across integration tests

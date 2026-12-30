@@ -8,9 +8,9 @@ import (
 
 	gopinecone "github.com/pinecone-io/go-pinecone/pinecone"
 
-	"github.com/hupe1980/agentmesh/pkg/embedding"
-	"github.com/hupe1980/agentmesh/pkg/vectorstore"
-	"github.com/hupe1980/agentmesh/pkg/vectorstore/pinecone"
+	"github.com/hupe1980/agentmesh/embedding"
+	"github.com/hupe1980/agentmesh/vectorstore"
+	"github.com/hupe1980/agentmesh/vectorstore/pinecone"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

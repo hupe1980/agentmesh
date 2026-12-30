@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/checkpoint"
-	"github.com/hupe1980/agentmesh/pkg/graph"
+	"github.com/hupe1980/agentmesh/checkpoint"
+	"github.com/hupe1980/agentmesh/graph"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -113,9 +113,10 @@ func TestInterrupt_WithApproval(t *testing.T) {
 	compiled, err := g.Build()
 	require.NoError(t, err)
 
+	var intErr *graph.InterruptError
 	// First Run - will hit interrupt
 	for _, err := range compiled.Run(ctx, nil, graph.WithRunID(runID)) {
-		var intErr *graph.InterruptError
+
 		if errors.As(err, &intErr) {
 			// Expected interrupt
 			break
@@ -131,16 +132,13 @@ func TestInterrupt_WithApproval(t *testing.T) {
 		Timestamp: time.Now(),
 	}
 
-	for _, err := range compiled.Resume(ctx, runID, graph.WithApproval("sensitive", approval)) {
+	for _, err := range compiled.Resume(ctx, runID, graph.WithApproval(intErr.PauseID, "sensitive", approval)) {
 		require.NoError(t, err)
 	}
 
 	assert.True(t, nodeExecuted, "Node should execute when approval provided")
 }
 
-// TestInterrupt_WithRejection tests that rejecting via missing approval stops execution.
-// NOTE: The current implementation doesn't distinguish between rejected and approved decisions.
-// Rejection is achieved by not providing any approval.
 func TestInterrupt_WithRejection(t *testing.T) {
 	t.Parallel()
 
@@ -155,12 +153,11 @@ func TestInterrupt_WithRejection(t *testing.T) {
 		return graph.Set(resultKey, "executed").End()
 	}, graph.END)
 	g.InterruptBefore("sensitive")
-	g.Start("sensitive")
+	g.Start("sensitive").WithCheckpointer(checkpoint.NewInMemoryCheckpointer(), "review")
 
 	compiled, err := g.Build()
 	require.NoError(t, err)
 
-	// Run WITHOUT providing any approval - this effectively rejects
 	var gotErr error
 	for _, err := range compiled.Run(ctx, nil) {
 		if err != nil {
@@ -175,6 +172,9 @@ func TestInterrupt_WithRejection(t *testing.T) {
 	var interruptErr *graph.InterruptError
 	require.True(t, errors.As(gotErr, &interruptErr))
 	assert.Equal(t, "sensitive", interruptErr.NodeName)
+	_, err = graph.Collect(compiled.Resume(ctx, "review", graph.WithApproval(interruptErr.PauseID, "sensitive", &graph.ApprovalResponse{Decision: graph.ApprovalRejected})))
+	require.ErrorIs(t, err, graph.ErrApprovalRejected)
+	require.False(t, nodeExecuted)
 }
 
 // TestInterrupt_MultipleNodes tests interrupts on multiple nodes in sequence.
@@ -225,7 +225,7 @@ func TestInterrupt_MultipleNodes(t *testing.T) {
 
 	// Resume with step1 approval - step1 executes, hits step2 interrupt
 	approval1 := &graph.ApprovalResponse{Decision: graph.ApprovalApproved, Timestamp: time.Now()}
-	for _, err := range compiled.Resume(ctx, runID, graph.WithApproval("step1", approval1)) {
+	for _, err := range compiled.Resume(ctx, runID, graph.WithApproval(interruptErr.PauseID, "step1", approval1)) {
 		if err != nil {
 			gotErr = err
 			break
@@ -239,7 +239,7 @@ func TestInterrupt_MultipleNodes(t *testing.T) {
 
 	// Resume with step2 approval - step2 executes, completes
 	approval2 := &graph.ApprovalResponse{Decision: graph.ApprovalApproved, Timestamp: time.Now()}
-	for _, err := range compiled.Resume(ctx, runID, graph.WithApproval("step2", approval2)) {
+	for _, err := range compiled.Resume(ctx, runID, graph.WithApproval(interruptErr.PauseID, "step2", approval2)) {
 		require.NoError(t, err)
 	}
 
@@ -293,7 +293,7 @@ func TestInterrupt_ChainWithPartialApproval(t *testing.T) {
 
 	// Resume with step1 approval only - step1 executes, step2 interrupts
 	approval1 := &graph.ApprovalResponse{Decision: graph.ApprovalApproved, Timestamp: time.Now()}
-	for _, err := range compiled.Resume(ctx, runID, graph.WithApproval("step1", approval1)) {
+	for _, err := range compiled.Resume(ctx, runID, graph.WithApproval(interruptErr.PauseID, "step1", approval1)) {
 		if err != nil {
 			gotErr = err
 			break

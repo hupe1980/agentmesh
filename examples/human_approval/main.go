@@ -8,8 +8,8 @@ import (
 	"log"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/checkpoint"
-	"github.com/hupe1980/agentmesh/pkg/graph"
+	"github.com/hupe1980/agentmesh/checkpoint"
+	"github.com/hupe1980/agentmesh/graph"
 )
 
 var (
@@ -29,7 +29,7 @@ func main() {
 
 	g.Node("prepare", func(ctx context.Context, scope graph.Scope) (*graph.Command, error) {
 		fmt.Println("  [prepare] Preparing task for approval")
-		return graph.Set(taskKey, "delete-production-database").
+		return graph.Set(taskKey, "ship order 42").
 			With(graph.SetValue(statusKey, "awaiting_approval")).
 			To("approve")
 	}, "approve")
@@ -60,21 +60,14 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// First run - will interrupt at approval
 	fmt.Println("\n--- First Run (will pause for approval) ---")
-	for _, err := range compiled.Run(ctx, nil, graph.WithRunID(runID)) {
-		if err != nil {
-			var intErr *graph.InterruptError
-			if errors.As(err, &intErr) {
-				fmt.Printf("  [INTERRUPT] Paused before node: %s\n", intErr.NodeName)
-				fmt.Println("  Simulating human review...")
-			} else {
-				log.Fatal(err)
-			}
-		}
+	_, err = graph.Collect(compiled.Run(ctx, nil))
+	var pause *graph.InterruptError
+	if !errors.As(err, &pause) {
+		log.Fatalf("expected a review request, got %v", err)
 	}
+	fmt.Printf("  Paused before %s\n", pause.NodeName)
 
-	// Resume with approval
 	fmt.Println("\n--- Resume with Approval ---")
 	approval := &graph.ApprovalResponse{
 		Decision:  graph.ApprovalApproved,
@@ -82,15 +75,9 @@ func main() {
 		User:      "admin@example.com",
 		Timestamp: time.Now(),
 	}
-	for _, err := range compiled.Resume(ctx, runID, graph.WithApproval("approve", approval)) {
+	for _, err := range compiled.Resume(ctx, runID, graph.WithApproval(pause.PauseID, "approve", approval)) {
 		if err != nil {
 			log.Fatal(err)
 		}
 	}
-
-	fmt.Println("\n  Human approval workflow enables:")
-	fmt.Println("    • Pausing before sensitive operations")
-	fmt.Println("    • Human review of planned actions")
-	fmt.Println("    • Audit trail of approvals")
-	fmt.Println("    • Resume/reject capability")
 }

@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/pregel"
-	predis "github.com/hupe1980/agentmesh/pkg/pregel/redis"
+	"github.com/hupe1980/agentmesh/pregel"
+	predis "github.com/hupe1980/agentmesh/pregel/redis"
 	"github.com/testcontainers/testcontainers-go/modules/redis"
 )
 

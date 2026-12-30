@@ -12,8 +12,8 @@ import (
 	"log"
 	"strings"
 
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	"github.com/hupe1980/agentmesh/pkg/message"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
 )
 
 // Parent graph keys for tracking workflow state
@@ -123,67 +123,24 @@ func main() {
 			To("run_validation")
 	}, "run_validation")
 
-	// Use graph.Subgraph() to embed the validation subgraph
-	g.Node("run_validation", graph.Subgraph(
-		validationSubgraph,
-		// Input mapper: parent messages -> subgraph input messages
-		func(ctx context.Context, view graph.ReadOnlyScope) ([]message.Message, error) {
-			lastMsg := graph.LastMessage(view)
-			input := ""
-			if lastMsg != nil {
-				input = lastMsg.String()
-			}
-			fmt.Printf("  [parent] Mapping input to validation subgraph: %s\n", input)
-			// Pass the last message to the subgraph
-			if lastMsg != nil {
-				return []message.Message{lastMsg}, nil
-			}
-			return nil, nil
-		},
-		// Output mapper: subgraph output message -> parent state updates
-		func(ctx context.Context, output message.Message) (graph.Updates, error) {
-			result := ""
-			if output != nil {
-				result = output.String()
-			}
-			fmt.Printf("  [parent] Got validation result: %s\n", result)
-			return graph.Updates{
-				// Store the validated result in messages
-				graph.MessagesKeyName: []message.Message{output},
-				stepsKey.Name():          []string{"Validation completed"},
-			}, nil
-		},
-	), "run_transform")
-
-	// Use graph.Subgraph() to embed the transformation subgraph
-	g.Node("run_transform", graph.Subgraph(
-		transformSubgraph,
-		// Input mapper: pass the last message to transform
-		func(ctx context.Context, view graph.ReadOnlyScope) ([]message.Message, error) {
-			lastMsg := graph.LastMessage(view)
-			input := ""
-			if lastMsg != nil {
-				input = lastMsg.String()
-			}
-			fmt.Printf("  [parent] Mapping input to transform subgraph: %s\n", input)
-			if lastMsg != nil {
-				return []message.Message{lastMsg}, nil
-			}
-			return nil, nil
-		},
-		// Output mapper: get the transformed result
-		func(ctx context.Context, output message.Message) (graph.Updates, error) {
-			result := ""
-			if output != nil {
-				result = output.String()
-			}
-			fmt.Printf("  [parent] Got transform result: %s\n", result)
-			return graph.Updates{
-				graph.MessagesKeyName: []message.Message{output},
-				stepsKey.Name():          []string{"Transform completed"},
-			}, nil
-		},
-	), "finalize")
+	// The parent passes one message in and appends the child's reply.
+	addStage := func(name string, child *graph.Graph, label, next string) {
+		g.Node(name, graph.Subgraph(child,
+			func(_ context.Context, view graph.ReadOnlyScope) ([]message.Message, error) {
+				if input := graph.LastMessage(view); input != nil {
+					return []message.Message{input}, nil
+				}
+				return nil, fmt.Errorf("%s requires input", name)
+			},
+			func(_ context.Context, output message.Message) (graph.Updates, error) {
+				return graph.Updates{
+					graph.MessagesKeyName: []message.Message{output},
+					stepsKey.Name():       []string{label + " completed"},
+				}, nil
+			}, next), next)
+	}
+	addStage("run_validation", validationSubgraph, "Validation", "run_transform")
+	addStage("run_transform", transformSubgraph, "Transform", "finalize")
 
 	// Finalize and show results
 	g.Node("finalize", func(ctx context.Context, scope graph.Scope) (*graph.Command, error) {

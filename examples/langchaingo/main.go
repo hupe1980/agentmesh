@@ -15,10 +15,10 @@ import (
 	"os"
 	"strings"
 
-	"github.com/hupe1980/agentmesh/pkg/agent"
-	"github.com/hupe1980/agentmesh/pkg/message"
-	modellc "github.com/hupe1980/agentmesh/pkg/model/langchaingo"
-	toollc "github.com/hupe1980/agentmesh/pkg/tool/langchaingo"
+	"github.com/hupe1980/agentmesh/agent"
+	"github.com/hupe1980/agentmesh/message"
+	modellc "github.com/hupe1980/agentmesh/model/langchaingo"
+	toollc "github.com/hupe1980/agentmesh/tool/langchaingo"
 	"github.com/tmc/langchaingo/llms/openai"
 	"github.com/tmc/langchaingo/tools"
 )

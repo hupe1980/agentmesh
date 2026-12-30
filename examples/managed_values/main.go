@@ -20,8 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	"github.com/hupe1980/agentmesh/pkg/message"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
 )
 
 // Define a key for storing results
@@ -83,9 +83,9 @@ func main() {
 		cachedTs := graph.GetManaged(ctx, scope, cachedTimeMV)
 
 		result := fmt.Sprintf(
-			"Execution #%d | API Key: %s... | Timeout: %s | Cached Time: %s",
+			"Execution #%d | API key configured: %t | Timeout: %s | Cached Time: %s",
 			execCount,
-			config.APIKey[:min(10, len(config.APIKey))],
+			config.APIKey != "",
 			config.Timeout,
 			cachedTs.Format(time.RFC3339),
 		)

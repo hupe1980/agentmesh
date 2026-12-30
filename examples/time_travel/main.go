@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/hupe1980/agentmesh/pkg/checkpoint"
-	"github.com/hupe1980/agentmesh/pkg/graph"
+	"github.com/hupe1980/agentmesh/checkpoint"
+	"github.com/hupe1980/agentmesh/graph"
 )
 
 var (
@@ -53,7 +53,10 @@ func main() {
 	g.Start("step1")
 	g.WithCheckpointer(checkpointer, "time-travel-run")
 
-	compiled, _ := g.Build()
+	compiled, err := g.Build()
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	// Run full workflow
 	fmt.Println("\n--- Running Full Workflow ---")
@@ -65,7 +68,10 @@ func main() {
 
 	// List all checkpoints (time travel history)
 	fmt.Println("\n--- Time Travel History ---")
-	checkpoints, _ := checkpointer.List(ctx, "time-travel-run")
+	checkpoints, err := checkpointer.List(ctx, "time-travel-run")
+	if err != nil {
+		log.Fatal(err)
+	}
 	for _, cp := range checkpoints {
 		fmt.Printf("  Superstep %d: step=%v, value=%v, status=%v\n",
 			cp.Superstep, cp.State["step"], cp.State["value"], cp.State["status"])

@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/event"
-	"github.com/hupe1980/agentmesh/pkg/logging"
-	modelmw "github.com/hupe1980/agentmesh/pkg/model/middleware"
-	toolmw "github.com/hupe1980/agentmesh/pkg/tool/middleware"
+	"github.com/hupe1980/agentmesh/event"
+	"github.com/hupe1980/agentmesh/logging"
+	modelmw "github.com/hupe1980/agentmesh/model/middleware"
+	toolmw "github.com/hupe1980/agentmesh/tool/middleware"
 )
 
 // SimpleLogger demonstrates logging integration
@@ -101,10 +101,10 @@ func main() {
 	fmt.Println("```go")
 	fmt.Println("import (")
 	fmt.Println("    \"log/slog\"")
-	fmt.Println("    \"github.com/hupe1980/agentmesh/pkg/graph\"")
-	fmt.Println("    graphmw \"github.com/hupe1980/agentmesh/pkg/graph/middleware\"")
-	fmt.Println("    modelmw \"github.com/hupe1980/agentmesh/pkg/model/middleware\"")
-	fmt.Println("    toolmw \"github.com/hupe1980/agentmesh/pkg/tool/middleware\"")
+	fmt.Println("    \"github.com/hupe1980/agentmesh/graph\"")
+	fmt.Println("    graphmw \"github.com/hupe1980/agentmesh/graph/middleware\"")
+	fmt.Println("    modelmw \"github.com/hupe1980/agentmesh/model/middleware\"")
+	fmt.Println("    toolmw \"github.com/hupe1980/agentmesh/tool/middleware\"")
 	fmt.Println(")")
 	fmt.Println("")
 	fmt.Println("agent.NewReAct(model,")

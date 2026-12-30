@@ -9,11 +9,11 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"github.com/hupe1980/agentmesh/pkg/agent"
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	"github.com/hupe1980/agentmesh/pkg/message"
-	"github.com/hupe1980/agentmesh/pkg/model/openai"
-	"github.com/hupe1980/agentmesh/pkg/tool/wasm"
+	"github.com/hupe1980/agentmesh/agent"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
+	"github.com/hupe1980/agentmesh/model/openai"
+	"github.com/hupe1980/agentmesh/tool/wasm"
 )
 
 func main() {
@@ -92,6 +92,10 @@ func main() {
 		fmt.Println()
 	}
 
+	if os.Getenv("OPENAI_API_KEY") == "" {
+		fmt.Println("Set OPENAI_API_KEY to run the optional model example.")
+		return
+	}
 	// Use the tool with a ReAct agent
 	fmt.Println("=== ReAct Agent Testing ===")
 	fmt.Println()

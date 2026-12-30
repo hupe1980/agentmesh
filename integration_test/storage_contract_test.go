@@ -1,0 +1,163 @@
+package integration_test
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hupe1980/agentmesh/checkpoint"
+	store "github.com/hupe1980/agentmesh/checkpoint/sql"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
+	"github.com/stretchr/testify/require"
+)
+
+type openStore func() checkpoint.Checkpointer
+
+func sqlStore(t *testing.T, driver, dsn string) openStore {
+	var db *sql.DB
+	t.Cleanup(func() {
+		if db != nil {
+			require.NoError(t, db.Close())
+		}
+	})
+	return func() checkpoint.Checkpointer {
+		if db != nil {
+			require.NoError(t, db.Close())
+		}
+		var err error
+		db, err = sql.Open(driver, dsn)
+		require.NoError(t, err)
+		s, err := store.NewCheckpointer(t.Context(), db)
+		require.NoError(t, err)
+		return s
+	}
+}
+
+func TestStorageContract(t *testing.T) {
+	t.Run("memory", func(t *testing.T) {
+		m := checkpoint.NewInMemoryCheckpointer()
+		storageContract(t, func() checkpoint.Checkpointer { return m })
+	})
+	t.Run("sqlite", func(t *testing.T) {
+		storageContract(t, sqlStore(t, "sqlite3", filepath.Join(t.TempDir(), "store.db")))
+	})
+}
+
+func storageContract(t *testing.T, open openStore) {
+	ctx := t.Context()
+	s := open()
+	for _, tc := range []struct {
+		id   string
+		step int64
+		want error
+	}{
+		{"", 0, checkpoint.ErrEmptyRunID}, {"x", -1, checkpoint.ErrInvalidSuperstep},
+		{"x\x00", 0, checkpoint.ErrInvalidRunID}, {"\xff", 0, checkpoint.ErrInvalidRunID},
+		{strings.Repeat("é", 511), 0, checkpoint.ErrInvalidRunID},
+	} {
+		require.ErrorIs(t, s.Save(ctx, &checkpoint.Checkpoint{RunID: tc.id, Superstep: tc.step}), tc.want)
+		_, err := s.LoadAtSuperstep(ctx, tc.id, tc.step)
+		require.ErrorIs(t, err, tc.want)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	require.ErrorIs(t, s.Save(cancelled, &checkpoint.Checkpoint{RunID: "stop"}), context.Canceled)
+	for _, id := range []string{"a", "A", "A ", strings.Repeat("é", 510)} {
+		for _, step := range []int64{10, 2, 10} {
+			require.NoError(t, s.Save(ctx, &checkpoint.Checkpoint{RunID: id, Superstep: step}))
+		}
+	}
+	s = open()
+	for _, id := range []string{"a", "A", "A ", strings.Repeat("é", 510)} {
+		history, err := s.List(ctx, id)
+		require.NoError(t, err)
+		require.Len(t, history, 2)
+		require.Equal(t, int64(10), history[0].Superstep)
+		cp, err := s.LoadAtSuperstep(ctx, id, 2)
+		require.NoError(t, err)
+		require.Equal(t, history[1], cp)
+		require.Equal(t, id, cp.RunID)
+		require.NoError(t, s.Delete(ctx, id))
+		var missing *checkpoint.RunNotFoundError
+		require.ErrorAs(t, s.Delete(ctx, id), &missing)
+		cp, err = s.Load(ctx, id)
+		require.NoError(t, err)
+		require.Nil(t, cp)
+	}
+	checkReviews(t, open)
+	encrypted := func() checkpoint.Checkpointer {
+		e, err := checkpoint.NewMultiKeyCheckpointer(open(), make([]byte, 32))
+		require.NoError(t, err)
+		return e
+	}
+	checkReviews(t, encrypted)
+	checkRestoredMessage(t, open)
+}
+
+func checkReviews(t *testing.T, open openStore) {
+	s, ctx := open(), t.Context()
+	stamp := func(sec int64) time.Time { return time.Unix(sec, 0).UTC() }
+	ids := []string{"z", "b", "a", "old", "replaced", "fallback", "undated"}
+	for i, id := range ids {
+		cp := &checkpoint.Checkpoint{RunID: id, Superstep: 1, PausedNodes: []string{"use"}}
+		if id != "undated" {
+			cp.Timestamp = stamp(int64(100 - i))
+		}
+		if id != "fallback" && id != "undated" {
+			first := int64(30)
+			if id == "z" {
+				first = 10
+			}
+			cp.ApprovalMetadata = &checkpoint.ApprovalMetadata{PendingApprovals: map[string]*checkpoint.PendingApproval{
+				"use": {RequestedAt: stamp(50)}, "other": {RequestedAt: stamp(first)},
+			}}
+		}
+		require.NoError(t, s.Save(ctx, cp))
+	}
+	require.NoError(t, s.Save(ctx, &checkpoint.Checkpoint{RunID: "old", Superstep: 2}))
+	require.NoError(t, s.Save(ctx, &checkpoint.Checkpoint{RunID: "replaced", Superstep: 1}))
+	s = open()
+	queue, err := s.ListPendingApprovals(ctx)
+	require.NoError(t, err)
+	var got []string
+	for _, cp := range queue {
+		got = append(got, cp.RunID)
+	}
+	require.Equal(t, []string{"z", "a", "b", "fallback", "undated"}, got)
+	for _, id := range ids {
+		require.NoError(t, s.Delete(ctx, id))
+	}
+}
+
+func checkRestoredMessage(t *testing.T, open openStore) {
+	ctx := t.Context()
+	build := func() *graph.Graph {
+		g, err := graph.New().Node("use", func(_ context.Context, s graph.Scope) (*graph.Command, error) {
+			parts := s.LastMessage().Parts()
+			if len(parts) != 2 {
+				return graph.Fail(fmt.Errorf("restored %d message parts", len(parts)))
+			}
+			data := parts[0].(message.DataPart).Data
+			uri, ok := parts[1].(message.FilePart).File.(message.FileURI)
+			if fmt.Sprint(data["shipment"]) != "9007199254740993" || fmt.Sprint(data["order"]) != "map[qty:7]" || !ok || uri.URI != "file:///abc" {
+				return graph.Fail(fmt.Errorf("restored data %v and attachment %v", data, parts[1]))
+			}
+			return graph.To(graph.END)
+		}, graph.END).Start("use").InterruptBefore("use").WithCheckpointer(open(), "job").Build()
+		require.NoError(t, err)
+		return g
+	}
+	nested := map[string]any{"qty": 7}
+	msg := message.NewHumanMessage(message.Parts{message.DataPart{Data: map[string]any{"shipment": int64(9007199254740993), "order": nested}}, message.FilePart{File: &message.FileURI{URI: "file:///abc"}}})
+	_, err := graph.Collect(build().Run(ctx, []message.Message{msg}))
+	var pause *graph.InterruptError
+	require.ErrorAs(t, err, &pause)
+	nested["qty"] = 9
+	_, err = graph.Collect(build().Resume(ctx, "job", graph.WithApproval(pause.PauseID, "use", &graph.ApprovalResponse{Decision: graph.ApprovalApproved})))
+	require.NoError(t, err)
+}

@@ -1,0 +1,351 @@
+package wasm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+
+	"github.com/hupe1980/agentmesh/internal/validate"
+	"github.com/hupe1980/agentmesh/tool"
+	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
+)
+
+// Compile-time check to ensure WASMTool implements tool.Tool interface
+var _ tool.Tool = (*WASMTool)(nil)
+
+// ToolSchema describes a WASM tool's interface for LLM function calling.
+type ToolSchema struct {
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	Parameters  *ParameterSchema `json:"parameters"`
+}
+
+// ParameterSchema describes the tool's input parameters.
+type ParameterSchema struct {
+	Type       string                    `json:"type"` // Always "object"
+	Properties map[string]PropertySchema `json:"properties"`
+	Required   []string                  `json:"required,omitempty"`
+}
+
+// PropertySchema describes a single parameter.
+type PropertySchema struct {
+	Type        string          `json:"type"` // "string", "number", "boolean", "array", "object"
+	Description string          `json:"description,omitempty"`
+	Enum        []string        `json:"enum,omitempty"`
+	Items       *PropertySchema `json:"items,omitempty"` // For arrays
+}
+
+// WASMTool executes WebAssembly modules with strict sandboxing.
+// Each call creates an anonymous guest instance with bounded linear memory.
+//
+//nolint:revive // WASMTool is intentionally prefixed to distinguish from generic tool.Tool interface
+type WASMTool struct {
+	name        string
+	description string
+
+	policy *SandboxPolicy
+	schema *ToolSchema
+
+	// Runtime state
+	runtime     wazero.Runtime
+	compiled    wazero.CompiledModule
+	runtimeOpts *RuntimeOptions
+}
+
+// RuntimeOptions configures the WASM runtime behavior.
+type RuntimeOptions struct {
+	// CompilationCache caches compiled WASM modules for faster startup
+	CompilationCache wazero.CompilationCache
+
+	// StdoutWriter redirects stdout output (nil = discard)
+	StdoutWriter io.Writer
+
+	// StderrWriter redirects stderr output (nil = discard)
+	StderrWriter io.Writer
+}
+
+// NewWASMTool creates a new WASM tool from compiled bytecode.
+// The tool is immediately validated and compiled, but not instantiated until Call().
+func NewWASMTool(ctx context.Context, name, description string, wasmBytes []byte, opts ...ToolOption) (*WASMTool, error) {
+	if err := validate.All(
+		validate.NotEmpty(name, "tool name"),
+		validate.NotEmptySlice(wasmBytes, "WASM bytecode"),
+	); err != nil {
+		return nil, err
+	}
+
+	tool := &WASMTool{
+		name:        name,
+		description: description,
+
+		policy:      DefaultSandboxPolicy(),
+		runtimeOpts: &RuntimeOptions{},
+	}
+
+	// Apply options
+	for _, opt := range opts {
+		opt(tool)
+	}
+
+	// Create runtime with compilation cache if provided
+	pages, err := tool.policy.memoryPages()
+	if err != nil {
+		return nil, err
+	}
+	policy := *tool.policy
+	tool.policy = &policy
+	runtimeConfig := wazero.NewRuntimeConfig().WithCloseOnContextDone(true).WithMemoryLimitPages(pages)
+	if tool.runtimeOpts.CompilationCache != nil {
+		runtimeConfig = runtimeConfig.WithCompilationCache(tool.runtimeOpts.CompilationCache)
+	}
+
+	tool.runtime = wazero.NewRuntimeWithConfig(ctx, runtimeConfig)
+
+	// Compile module (validates WASM)
+	compiled, err := tool.runtime.CompileModule(ctx, wasmBytes)
+	if err != nil {
+		if closeErr := tool.runtime.Close(ctx); closeErr != nil {
+			return nil, fmt.Errorf("failed to compile WASM module: %w (cleanup error: %w)", err, closeErr)
+		}
+		return nil, fmt.Errorf("failed to compile WASM module: %w", err)
+	}
+	if _, err = wasi_snapshot_preview1.Instantiate(ctx, tool.runtime); err != nil {
+		_ = tool.runtime.Close(ctx)
+		return nil, fmt.Errorf("instantiate WASI: %w", err)
+	}
+	tool.compiled = compiled
+
+	return tool, nil
+}
+
+// ToolOption configures a WASMTool.
+type ToolOption func(*WASMTool)
+
+// WithPolicy sets the sandbox policy for the tool.
+func WithPolicy(policy *SandboxPolicy) ToolOption {
+	return func(t *WASMTool) {
+		t.policy = policy
+	}
+}
+
+// WithCompilationCache enables compilation caching for faster instantiation.
+func WithCompilationCache(cache wazero.CompilationCache) ToolOption {
+	return func(t *WASMTool) {
+		t.runtimeOpts.CompilationCache = cache
+	}
+}
+
+// WithStdout redirects stdout to the provided writer.
+func WithStdout(w io.Writer) ToolOption {
+	return func(t *WASMTool) {
+		t.runtimeOpts.StdoutWriter = w
+	}
+}
+
+// WithStderr redirects stderr to the provided writer.
+func WithStderr(w io.Writer) ToolOption {
+	return func(t *WASMTool) {
+		t.runtimeOpts.StderrWriter = w
+	}
+}
+
+// WithSchema sets the tool schema for LLM integration.
+func WithSchema(schema *ToolSchema) ToolOption {
+	return func(t *WASMTool) {
+		t.schema = schema
+	}
+}
+
+// Name returns the tool name.
+func (w *WASMTool) Name() string {
+	return w.name
+}
+
+// Description returns the tool description.
+func (w *WASMTool) Description() string {
+	return w.description
+}
+
+// Definition returns the tool definition for LLM function calling.
+// Implements the tool.Tool interface.
+func (w *WASMTool) Definition() *tool.Definition {
+	var params map[string]any
+
+	if w.schema == nil {
+		// Fallback: minimal definition without parameters
+		params = map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		}
+	} else {
+		params = map[string]any{
+			"type":       w.schema.Parameters.Type,
+			"properties": w.schema.Parameters.Properties,
+		}
+		if len(w.schema.Parameters.Required) > 0 {
+			params["required"] = w.schema.Parameters.Required
+		}
+	}
+
+	name := w.name
+	description := w.description
+	if w.schema != nil {
+		name = w.schema.Name
+		description = w.schema.Description
+	}
+
+	return &tool.Definition{
+		Type: "function",
+		Function: tool.FunctionDefinition{
+			Name:        name,
+			Description: description,
+			Parameters:  params,
+		},
+	}
+}
+
+// Call executes the WASM tool with JSON arguments.
+// The tool is instantiated, executed, and immediately destroyed for isolation.
+func (w *WASMTool) Call(ctx context.Context, argsJSON string) (any, error) {
+	ctx, cancel := context.WithTimeout(ctx, w.policy.Timeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if int64(len(argsJSON)) > w.policy.MaxMemory {
+		return nil, fmt.Errorf("input exceeds guest memory limit")
+	}
+	// Instantiate module with policy-based configuration
+	mod, err := w.instantiateWithPolicy(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to instantiate WASM module: %w", err)
+	}
+	defer func() { _ = mod.Close(ctx) }()
+	if mod.Memory() == nil {
+		return nil, errors.New("WASM module has no memory")
+	}
+	executeFunc := mod.ExportedFunction("execute")
+	if executeFunc == nil {
+		return nil, errors.New("WASM module does not export 'execute' function")
+	}
+
+	// Allocate memory for input JSON
+	inputPtr, inputLen, err := w.allocateString(ctx, mod, argsJSON)
+	if err != nil {
+		return nil, fmt.Errorf("failed to allocate input memory: %w", err)
+	}
+
+	// Call execute(inputPtr, inputLen) - stores result in globals
+	_, err = executeFunc.Call(ctx, uint64(inputPtr), uint64(inputLen))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("wasm execution failed: %w", err)
+	}
+
+	return w.readResult(ctx, mod)
+}
+
+func (w *WASMTool) readResult(ctx context.Context, mod api.Module) (any, error) {
+	// Get result pointer and length from exported functions
+	getPtrFunc := mod.ExportedFunction("get_result_ptr")
+	getLenFunc := mod.ExportedFunction("get_result_len")
+	if getPtrFunc == nil || getLenFunc == nil {
+		return nil, errors.New("WASM module does not export get_result_ptr/get_result_len functions")
+	}
+
+	ptrResults, err := getPtrFunc.Call(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get result pointer: %w", err)
+	}
+
+	lenResults, err := getLenFunc.Call(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get result length: %w", err)
+	}
+
+	if len(ptrResults) != 1 || len(lenResults) != 1 || ptrResults[0] > 1<<32-1 || lenResults[0] > 1<<32-1 {
+		return nil, errors.New("invalid WASM result location")
+	}
+	resultPtr := uint32(ptrResults[0]) // #nosec G115 - WASM address space is 32-bit
+	resultLen := uint32(lenResults[0]) // #nosec G115 - WASM length values are 32-bit
+
+	if int64(resultLen) > w.policy.MaxOutputSize {
+		return nil, errors.New("WASM result exceeds output limit")
+	}
+	if resultLen == 0 {
+		return nil, ErrEmptyResult
+	}
+
+	resultJSON, err := w.readString(mod, resultPtr, resultLen)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read result: %w", err)
+	}
+
+	// Parse result JSON
+	var result any
+	if err := json.Unmarshal([]byte(resultJSON), &result); err != nil {
+		return nil, fmt.Errorf("failed to parse result JSON: %w", err)
+	}
+
+	return result, nil
+}
+
+// instantiateWithPolicy creates a module instance with sandbox policy applied.
+func (w *WASMTool) instantiateWithPolicy(ctx context.Context) (api.Module, error) {
+	// Configure WASI with restrictions
+	config := wazero.NewModuleConfig().WithName("")
+	if w.runtimeOpts.StdoutWriter != nil {
+		config = config.WithStdout(w.limitWriter(w.runtimeOpts.StdoutWriter))
+	}
+	if w.runtimeOpts.StderrWriter != nil {
+		config = config.WithStderr(w.limitWriter(w.runtimeOpts.StderrWriter))
+	}
+	return w.runtime.InstantiateModule(ctx, w.compiled, config)
+}
+
+// limitWriter wraps a writer to enforce MaxOutputSize.
+func (w *WASMTool) limitWriter(wr io.Writer) io.Writer {
+	if w.policy.MaxOutputSize > 0 {
+		return &limitedWriter{
+			Writer: wr,
+			Limit:  w.policy.MaxOutputSize,
+		}
+	}
+	return wr
+}
+
+// limitedWriter implements io.Writer with a size limit.
+type limitedWriter struct {
+	Writer  io.Writer
+	Limit   int64
+	Written int64
+}
+
+func (lw *limitedWriter) Write(p []byte) (n int, err error) {
+	if lw.Written >= lw.Limit {
+		return 0, fmt.Errorf("output size limit exceeded: %d bytes", lw.Limit)
+	}
+
+	remaining := lw.Limit - lw.Written
+	if int64(len(p)) > remaining {
+		p = p[:remaining]
+	}
+
+	n, err = lw.Writer.Write(p)
+	lw.Written += int64(n)
+	return n, err
+}
+
+// Close releases resources associated with the WASM tool.
+func (w *WASMTool) Close(ctx context.Context) error {
+	if w.runtime != nil {
+		return w.runtime.Close(ctx)
+	}
+	return nil
+}

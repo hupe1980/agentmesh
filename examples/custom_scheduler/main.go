@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/hupe1980/agentmesh/pkg/pregel"
+	"github.com/hupe1980/agentmesh/pregel"
 )
 
 // mockGraph implements pregel.Graph interface for demonstration

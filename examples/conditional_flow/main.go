@@ -1,29 +1,12 @@
-// Package main demonstrates conditional routing and dynamic branching with graph.
-// This example shows how to:
-//   - Create conditional edges that route to different nodes based on state
-//   - Use ListKey for accumulating action history
-//   - Build decision trees with branching logic
-//   - Execute the same graph with different inputs to show routing variations
-//
-// Key concepts:
-//   - Command-based routing: Dynamic routing via graph.Set().To() in node logic
-//   - View: Read state values to make routing decisions
-//   - ListKey with Append: Accumulate values without overwriting (like a list)
-//
-// Comparison with old API:
-//   Old API: 57 lines of setup and node definitions
-//   New API: 38 lines (33% reduction)
-//
-// Run: go run main.go
-
+// Package main demonstrates state-dependent routing.
 package main
 
 import (
 	"context"
 	"fmt"
 
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	"github.com/hupe1980/agentmesh/pkg/message"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
 )
 
 // Define typed keys at package level
@@ -44,7 +27,7 @@ func main() {
 }
 
 func runScenario(choice string) {
-	fmt.Printf("=== Conditional Flow Example (graph2): %s ===\n", choice)
+	fmt.Printf("=== Conditional Flow Example: %s ===\n", choice)
 
 	// Create graph with all keys - much simpler than old API
 	g := graph.New(

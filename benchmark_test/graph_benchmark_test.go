@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	"github.com/hupe1980/agentmesh/pkg/message"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
 )
 
 // Common keys for benchmarks
@@ -31,8 +31,14 @@ func BenchmarkGraph_SimpleExecution(b *testing.B) {
 
 		builder.Start("increment")
 
-		g, _ := builder.Build()
-		for range g.Run(ctx, nil) {
+		g, err := builder.Build()
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, err := range g.Run(ctx, nil) {
+			if err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 }
@@ -60,7 +66,10 @@ func BenchmarkGraph_LinearChain(b *testing.B) {
 
 		builder.Start("node_0")
 
-		g, _ := builder.Build()
+		g, err := builder.Build()
+		if err != nil {
+			b.Fatal(err)
+		}
 		return g
 	}
 
@@ -69,7 +78,10 @@ func BenchmarkGraph_LinearChain(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			g := createChainGraph(5)
-			for range g.Run(ctx, nil) {
+			for _, err := range g.Run(ctx, nil) {
+				if err != nil {
+					b.Fatal(err)
+				}
 			}
 		}
 	})
@@ -79,7 +91,10 @@ func BenchmarkGraph_LinearChain(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			g := createChainGraph(10)
-			for range g.Run(ctx, nil) {
+			for _, err := range g.Run(ctx, nil) {
+				if err != nil {
+					b.Fatal(err)
+				}
 			}
 		}
 	})
@@ -89,7 +104,10 @@ func BenchmarkGraph_LinearChain(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			g := createChainGraph(20)
-			for range g.Run(ctx, nil) {
+			for _, err := range g.Run(ctx, nil) {
+				if err != nil {
+					b.Fatal(err)
+				}
 			}
 		}
 	})
@@ -116,7 +134,9 @@ func BenchmarkGraph_Build(b *testing.B) {
 		}
 
 		builder.Start("node_0")
-		_, _ = builder.Build()
+		if _, err := builder.Build(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -145,8 +165,14 @@ func BenchmarkGraph_ParallelNodes(b *testing.B) {
 
 		builder.Start("start")
 
-		g, _ := builder.Build()
-		for range g.Run(ctx, nil) {
+		g, err := builder.Build()
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, err := range g.Run(ctx, nil) {
+			if err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 }
@@ -168,13 +194,19 @@ func BenchmarkGraph_MessageExecution(b *testing.B) {
 
 		builder.Start("process")
 
-		g, _ := builder.Build()
+		g, err := builder.Build()
+		if err != nil {
+			b.Fatal(err)
+		}
 
 		input := []message.Message{
 			message.NewHumanMessageFromText("Hello"),
 		}
 
-		for range g.Run(ctx, input) {
+		for _, err := range g.Run(ctx, input) {
+			if err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 }
@@ -204,13 +236,19 @@ func BenchmarkGraph_MessageChain(b *testing.B) {
 
 			builder.Start("node1")
 
-			g, _ := builder.Build()
+			g, err := builder.Build()
+			if err != nil {
+				b.Fatal(err)
+			}
 
 			input := []message.Message{
 				message.NewHumanMessageFromText("Start"),
 			}
 
-			for range g.Run(ctx, input) {
+			for _, err := range g.Run(ctx, input) {
+				if err != nil {
+					b.Fatal(err)
+				}
 			}
 		}
 	})
@@ -227,13 +265,19 @@ func BenchmarkGraph_PrebuiltExecution(b *testing.B) {
 
 	builder.Start("process")
 
-	g, _ := builder.Build()
+	g, err := builder.Build()
+	if err != nil {
+		b.Fatal(err)
+	}
 
 	ctx := context.Background()
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		for range g.Run(ctx, nil) {
+		for _, err := range g.Run(ctx, nil) {
+			if err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 }
@@ -249,7 +293,10 @@ func BenchmarkGraph_PrebuiltMessageExecution(b *testing.B) {
 
 	builder.Start("process")
 
-	g, _ := builder.Build()
+	g, err := builder.Build()
+	if err != nil {
+		b.Fatal(err)
+	}
 
 	ctx := context.Background()
 	input := []message.Message{
@@ -258,7 +305,10 @@ func BenchmarkGraph_PrebuiltMessageExecution(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		for range g.Run(ctx, input) {
+		for _, err := range g.Run(ctx, input) {
+			if err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 }

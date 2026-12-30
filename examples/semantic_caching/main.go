@@ -6,12 +6,12 @@ import (
 	"os"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/cache"
-	"github.com/hupe1980/agentmesh/pkg/embedding"
-	"github.com/hupe1980/agentmesh/pkg/embedding/openai"
-	"github.com/hupe1980/agentmesh/pkg/message"
-	"github.com/hupe1980/agentmesh/pkg/model"
-	modelmw "github.com/hupe1980/agentmesh/pkg/model/middleware"
+	"github.com/hupe1980/agentmesh/cache"
+	"github.com/hupe1980/agentmesh/embedding"
+	"github.com/hupe1980/agentmesh/embedding/openai"
+	"github.com/hupe1980/agentmesh/message"
+	"github.com/hupe1980/agentmesh/model"
+	modelmw "github.com/hupe1980/agentmesh/model/middleware"
 )
 
 // This example demonstrates semantic caching in action using OpenAI embeddings.

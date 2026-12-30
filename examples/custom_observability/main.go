@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/event"
-	"github.com/hupe1980/agentmesh/pkg/graph"
+	"github.com/hupe1980/agentmesh/event"
+	"github.com/hupe1980/agentmesh/graph"
 )
 
 var taskKey = graph.NewKey[string]("task")

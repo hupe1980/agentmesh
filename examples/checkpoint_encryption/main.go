@@ -9,12 +9,11 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"fmt"
 	"log"
 
-	"github.com/hupe1980/agentmesh/pkg/checkpoint"
-	"github.com/hupe1980/agentmesh/pkg/graph"
+	"github.com/hupe1980/agentmesh/checkpoint"
+	"github.com/hupe1980/agentmesh/graph"
 )
 
 // State keys for sensitive data
@@ -48,8 +47,6 @@ func basicEncryptionExample(ctx context.Context) {
 	if _, err := rand.Read(key); err != nil {
 		log.Fatal(err)
 	}
-
-	fmt.Printf("  Generated encryption key: %s...\n", base64.StdEncoding.EncodeToString(key)[:20])
 
 	// Create base checkpointer (in-memory for demo)
 	baseCheckpointer := checkpoint.NewInMemoryCheckpointer()
@@ -100,27 +97,36 @@ func basicEncryptionExample(ctx context.Context) {
 		log.Fatal(err)
 	}
 
-	fmt.Printf("  Decrypted state: credit_card=%s, ssn=%s\n",
-		cp.State["credit_card"], cp.State["ssn"])
+	if cp == nil || len(cp.State) == 0 {
+		log.Fatal("missing encrypted state")
+	}
 }
 
 func keyRotationExample(ctx context.Context) {
 	// Old key
 	oldKey := make([]byte, 32)
-	rand.Read(oldKey)
+	if _, err := rand.Read(oldKey); err != nil {
+		log.Fatal(err)
+	}
 
 	// New key for rotation
 	newKey := make([]byte, 32)
-	rand.Read(newKey)
+	if _, err := rand.Read(newKey); err != nil {
+		log.Fatal(err)
+	}
 
 	fmt.Println("  Key rotation allows updating encryption keys without data loss")
-	fmt.Printf("  Old key: %s...\n", base64.StdEncoding.EncodeToString(oldKey)[:16])
-	fmt.Printf("  New key: %s...\n", base64.StdEncoding.EncodeToString(newKey)[:16])
 
 	// Create checkpointer with old key
 	baseCheckpointer := checkpoint.NewInMemoryCheckpointer()
-	oldEncryptor, _ := checkpoint.NewAES256GCMEncryptor(oldKey)
-	encryptedCheckpointer, _ := checkpoint.NewEncryptedCheckpointer(baseCheckpointer, oldEncryptor)
+	oldEncryptor, err := checkpoint.NewAES256GCMEncryptor(oldKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	encryptedCheckpointer, err := checkpoint.NewEncryptedCheckpointer(baseCheckpointer, oldEncryptor)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	// Save checkpoint with old key
 	cp := &checkpoint.Checkpoint{
@@ -128,14 +134,27 @@ func keyRotationExample(ctx context.Context) {
 		Superstep: 1,
 		State:     map[string]any{"secret": "my-secret-data"},
 	}
-	encryptedCheckpointer.Save(ctx, cp)
+	if err := encryptedCheckpointer.Save(ctx, cp); err != nil {
+		log.Fatal(err)
+	}
 	fmt.Println("  Saved checkpoint with old key")
 
 	// Load and re-save with new key
-	loaded, _ := encryptedCheckpointer.Load(ctx, "rotation-test")
-	newEncryptor, _ := checkpoint.NewAES256GCMEncryptor(newKey)
-	newCheckpointer, _ := checkpoint.NewEncryptedCheckpointer(baseCheckpointer, newEncryptor)
-	newCheckpointer.Save(ctx, loaded)
+	loaded, err := encryptedCheckpointer.Load(ctx, "rotation-test")
+	if err != nil {
+		log.Fatal(err)
+	}
+	newEncryptor, err := checkpoint.NewAES256GCMEncryptor(newKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	newCheckpointer, err := checkpoint.NewEncryptedCheckpointer(baseCheckpointer, newEncryptor)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := newCheckpointer.Save(ctx, loaded); err != nil {
+		log.Fatal(err)
+	}
 
 	fmt.Println("  ✓ Key rotated successfully")
 }
@@ -143,19 +162,25 @@ func keyRotationExample(ctx context.Context) {
 func passwordBasedExample(ctx context.Context) {
 	password := "my-secure-password"
 	salt := make([]byte, 16)
-	rand.Read(salt)
+	if _, err := rand.Read(salt); err != nil {
+		log.Fatal(err)
+	}
 
 	fmt.Println("  Deriving encryption key from password...")
-	fmt.Printf("  Password: %s\n", password)
 
 	// Derive key from password using PBKDF2
 	key := checkpoint.DeriveKeyFromPassword(password, salt)
-	fmt.Printf("  Derived key: %s...\n", base64.StdEncoding.EncodeToString(key)[:20])
 
 	// Use derived key for encryption
 	baseCheckpointer := checkpoint.NewInMemoryCheckpointer()
-	encryptor, _ := checkpoint.NewAES256GCMEncryptor(key)
-	encryptedCheckpointer, _ := checkpoint.NewEncryptedCheckpointer(baseCheckpointer, encryptor)
+	encryptor, err := checkpoint.NewAES256GCMEncryptor(key)
+	if err != nil {
+		log.Fatal(err)
+	}
+	encryptedCheckpointer, err := checkpoint.NewEncryptedCheckpointer(baseCheckpointer, encryptor)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	// Save encrypted checkpoint
 	cp := &checkpoint.Checkpoint{
@@ -163,10 +188,15 @@ func passwordBasedExample(ctx context.Context) {
 		Superstep: 1,
 		State:     map[string]any{"sensitive": "password-protected-data"},
 	}
-	encryptedCheckpointer.Save(ctx, cp)
+	if err := encryptedCheckpointer.Save(ctx, cp); err != nil {
+		log.Fatal(err)
+	}
 
 	// Verify decryption works
-	loaded, _ := encryptedCheckpointer.Load(ctx, "password-derived")
-	fmt.Printf("  Decrypted: %v\n", loaded.State["sensitive"])
+	loaded, err := encryptedCheckpointer.Load(ctx, "password-derived")
+	if err != nil || loaded == nil {
+		log.Fatal("failed to restore encrypted record")
+	}
+
 	fmt.Println("  ✓ Password-based encryption working")
 }

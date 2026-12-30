@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/hupe1980/agentmesh/pkg/embedding"
-	"github.com/hupe1980/agentmesh/pkg/retrieval"
-	"github.com/hupe1980/agentmesh/pkg/vectorstore"
-	vsmemory "github.com/hupe1980/agentmesh/pkg/vectorstore/memory"
+	"github.com/hupe1980/agentmesh/embedding"
+	"github.com/hupe1980/agentmesh/retrieval"
+	"github.com/hupe1980/agentmesh/vectorstore"
+	vsmemory "github.com/hupe1980/agentmesh/vectorstore/memory"
 )
 
 func main() {

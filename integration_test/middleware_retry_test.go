@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	graphmw "github.com/hupe1980/agentmesh/pkg/graph/middleware"
+	"github.com/hupe1980/agentmesh/graph"
+	graphmw "github.com/hupe1980/agentmesh/graph/middleware"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

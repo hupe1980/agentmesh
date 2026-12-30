@@ -11,10 +11,10 @@ import (
 	a2atypes "github.com/a2aproject/a2a-go/a2a"
 	"github.com/a2aproject/a2a-go/a2agrpc"
 	"github.com/a2aproject/a2a-go/a2asrv"
-	"github.com/hupe1980/agentmesh/pkg/a2a"
-	"github.com/hupe1980/agentmesh/pkg/agent"
-	"github.com/hupe1980/agentmesh/pkg/model/openai"
-	"github.com/hupe1980/agentmesh/pkg/tool"
+	"github.com/hupe1980/agentmesh/a2a"
+	"github.com/hupe1980/agentmesh/agent"
+	"github.com/hupe1980/agentmesh/model/openai"
+	"github.com/hupe1980/agentmesh/tool"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 )
@@ -62,7 +62,7 @@ func main() {
 	agentCard := a2a.CreateAgentCard(
 		"AgentMesh ReAct Agent",
 		"A ReAct reasoning agent powered by AgentMesh, exposed via the A2A protocol",
-		fmt.Sprintf("localhost:%d", *grpcPort),
+		fmt.Sprintf("127.0.0.1:%d", *grpcPort),
 		[]a2atypes.AgentSkill{
 			a2a.CreateAgentSkill(
 				"react",
@@ -91,8 +91,8 @@ func main() {
 	})
 
 	log.Printf("🚀 AgentMesh A2A Server starting...")
-	log.Printf("   gRPC server: localhost:%d", *grpcPort)
-	log.Printf("   AgentCard:   http://localhost:%d/.well-known/agent-card", *cardPort)
+	log.Printf("   gRPC server: 127.0.0.1:%d", *grpcPort)
+	log.Printf("   AgentCard:   http://127.0.0.1:%d/.well-known/agent-card", *cardPort)
 
 	if err := group.Wait(); err != nil {
 		log.Fatalf("Server error: %v", err)
@@ -100,7 +100,7 @@ func main() {
 }
 
 func startGRPCServer(port int, executor *a2a.Executor) error {
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return fmt.Errorf("failed to listen: %w", err)
 	}
@@ -120,7 +120,7 @@ func startGRPCServer(port int, executor *a2a.Executor) error {
 }
 
 func servePublicCard(port int, card *a2atypes.AgentCard) error {
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return fmt.Errorf("failed to listen: %w", err)
 	}

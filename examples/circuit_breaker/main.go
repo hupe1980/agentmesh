@@ -6,8 +6,8 @@ import (
 	"log"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/tool"
-	toolmw "github.com/hupe1980/agentmesh/pkg/tool/middleware"
+	"github.com/hupe1980/agentmesh/tool"
+	toolmw "github.com/hupe1980/agentmesh/tool/middleware"
 )
 
 // FlakyTool simulates an unreliable external service

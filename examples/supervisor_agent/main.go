@@ -16,10 +16,10 @@ import (
 	"os"
 	"strings"
 
-	"github.com/hupe1980/agentmesh/pkg/agent"
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	"github.com/hupe1980/agentmesh/pkg/message"
-	"github.com/hupe1980/agentmesh/pkg/model/openai"
+	"github.com/hupe1980/agentmesh/agent"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
+	"github.com/hupe1980/agentmesh/model/openai"
 )
 
 func main() {
@@ -109,7 +109,6 @@ Use handoff_to_history for historical questions.
 Use handoff_to_code for programming tasks.
 Always provide the full task context when delegating.`),
 		agent.WithMaxIterations(10),
-		agent.WithWorkerRetries(2),
 	)
 }
 

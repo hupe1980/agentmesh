@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/embedding"
-	"github.com/hupe1980/agentmesh/pkg/vectorstore"
-	vspgvector "github.com/hupe1980/agentmesh/pkg/vectorstore/pgvector"
+	"github.com/hupe1980/agentmesh/embedding"
+	"github.com/hupe1980/agentmesh/vectorstore"
+	vspgvector "github.com/hupe1980/agentmesh/vectorstore/pgvector"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"

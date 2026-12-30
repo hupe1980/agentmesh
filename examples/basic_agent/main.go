@@ -1,12 +1,4 @@
-// Package main demonstrates the fundamentals of building a ReAct (Reasoning + Acting) agent
-// with tool integration. This example shows:
-//   - Creating function-based tools with automatic JSON schema generation
-//   - Building a ReAct agent that reasons about when to use tools
-//   - Executing the agent with conversational messages
-//   - Processing the complete message transcript including tool calls
-//
-// Run: OPENAI_API_KEY=sk-... go run main.go
-
+// Package main calls an OpenAI model with a local weather tool.
 package main
 
 import (
@@ -15,11 +7,12 @@ import (
 	"log"
 	"os"
 	"strings"
+	"time"
 
-	"github.com/hupe1980/agentmesh/pkg/agent"
-	"github.com/hupe1980/agentmesh/pkg/message"
-	"github.com/hupe1980/agentmesh/pkg/model/openai"
-	"github.com/hupe1980/agentmesh/pkg/tool"
+	"github.com/hupe1980/agentmesh/agent"
+	"github.com/hupe1980/agentmesh/message"
+	"github.com/hupe1980/agentmesh/model/openai"
+	"github.com/hupe1980/agentmesh/tool"
 )
 
 // weatherArgs defines the JSON schema for the weather tool's parameters.
@@ -51,11 +44,6 @@ func main() {
 		log.Fatalf("OPENAI_API_KEY environment variable is required")
 	}
 
-	// Create a tool from a Go function
-	// NewFuncTool automatically:
-	//   - Generates JSON schema from weatherArgs struct
-	//   - Handles argument parsing and validation
-	//   - Manages error handling
 	weatherTool, err := tool.NewFuncTool(
 		"get_weather",
 		"Lookup the current weather for a given city",
@@ -65,10 +53,6 @@ func main() {
 		log.Fatalf("failed to create weather tool: %v", err)
 	}
 
-	// Build a ReAct agent that:
-	//   - Uses GPT to reason about tool usage
-	//   - Automatically calls tools when needed
-	//   - Iterates until reaching a final answer
 	compiled, err := agent.NewReAct(
 		openai.NewModel(),
 		agent.WithTools(weatherTool),
@@ -83,24 +67,16 @@ func main() {
 	)
 	human := message.NewHumanMessageFromText("What's the weather like in Berlin right now?")
 
-	// Execute the agent
-	// The agent will:
-	//   1. Analyze the question
-	//   2. Decide to call get_weather tool
-	//   3. Process the tool result
-	//   4. Generate a natural language response
-
-	// Display the complete conversation transcript
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	fmt.Println("=== Agent Transcript ===")
 	fmt.Println()
 	i := 0
-	for evt, err := range compiled.Run(context.Background(), []message.Message{system, human}) {
+	for evt, err := range compiled.Run(ctx, []message.Message{system, human}) {
 		if err != nil {
-			fmt.Printf("Error: %v\n", err)
-			break
+			log.Fatal(err)
 		}
 
-		// Each event is now a Message directly
 		if evt == nil {
 			continue
 		}

@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block content %}
+<main class="wrap home" id="main">
+  <section class="intro">
+    <div class="pitch">
+      <p class="eyebrow"><span></span>Agent orchestration for Go</p>
+      <h1>Build agents.<br><em>Keep control.</em></h1>
+      <p class="intro-text">AgentMesh is a Go library for AI agents and workflows. Connect models to typed tools, run branches in parallel and pause for human approval.</p>
+      <div class="actions"><a class="btn primary" href="{{ start }}">Get started <span>→</span></a><a class="btn" href="{{ docs_url }}">Explore docs</a></div>
+    </div>
+    <div class="demo" data-state="review">
+      <div class="cap"><span><i></i> Order workflow</span><span class="mono">Interactive demo</span></div>
+      <div class="canvas">
+        <svg viewBox="0 0 540 290" role="img" aria-label="Inventory and pricing run in parallel. Review gates the shipping step.">
+          <g class="wire">
+            <path d="M70 145H99Q117 145 117 127V82Q117 64 135 64H201M70 145H99Q117 145 117 163V208Q117 226 135 226H201"/>
+            <path d="M201 64H272Q290 64 290 82V127Q290 145 308 145H357M201 226H272Q290 226 290 208V163Q290 145 308 145H357"/>
+            <path class="future" d="M357 145H483"/>
+          </g>
+          <g class="joint"><circle cx="105" cy="145" r="4.5"/><circle cx="302" cy="145" r="4.5"/></g>
+          <g class="node" transform="translate(55 145)">
+            <rect x="-26" y="-26" width="52" height="52" rx="14"/>
+            <path d="M-10-10H10V10H-10ZM-5-4H5M-5 1H5M-5 6H0"/>
+            <text y="50">Order</text>
+          </g>
+          <g class="node" transform="translate(201 64)">
+            <rect x="-26" y="-26" width="52" height="52" rx="14"/>
+            <path d="M0-12 11-6V6L0 12-11 6V-6ZM0 12V0L11-6M0 0-11-6M-5.5-9 5.5-3"/>
+            <text y="50">Inventory</text>
+          </g>
+          <g class="node" transform="translate(201 226)">
+            <rect x="-26" y="-26" width="52" height="52" rx="14"/>
+            <path d="M-11-11H0L12 1 1 12-11 0Z"/><circle cx="-5" cy="-5" r="2" fill="none" stroke="white" stroke-width="2"/>
+            <text y="50">Pricing</text>
+          </g>
+          <g class="node review" transform="translate(357 145)">
+            <circle class="halo" r="42"/>
+            <rect x="-28" y="-28" width="56" height="56" rx="15"/>
+            <path d="M0-12a5 5 0 1 1 0 10 5 5 0 1 1 0-10ZM-10 10Q-10 2 0 2T10 10"/>
+            <text y="56">Review</text>
+          </g>
+          <g class="node ship" transform="translate(483 145)">
+            <rect x="-26" y="-26" width="52" height="52" rx="14"/>
+            <path d="M-11-1 12-11 2 12-1 2ZM-1 2 12-11"/>
+            <text y="50">Ship</text>
+          </g>
+        </svg>
+      </div>
+      <div class="controls">
+        <div role="status"><small class="mono">Step 03 / 04</small><strong>Awaiting approval</strong></div>
+        <button class="btn" data-action="reject">Reject</button>
+        <button class="btn accent" data-action="approve">Approve <span>→</span></button>
+        <button class="btn" data-action="reset" hidden>↻ Run again</button>
+      </div>
+    </div>
+  </section>
+  <section class="first">
+    <div>
+      <p class="eyebrow"><span></span>Quickstart</p>
+      <h2>One tool call.<br>No API key.</h2>
+      <p>Run a typed Go function with a scripted model. You need Go {{ config.extra.minimum_go }} or later and module access on the first run.</p>
+      <a class="text-link" href="{{ start }}">Read the Go example →</a>
+    </div>
+    <div class="terminal">
+      <div class="cap"><span class="mono">❯_ &nbsp; Terminal</span><button class="copy" data-copy="commands">Copy commands</button></div>
+      <pre><code id="commands">go run github.com/hupe1980/agentmesh/examples/quickstart@{{ config.extra.version }}</code></pre>
+      <pre class="result"><code>42
+Ship 42 items.</code></pre>
+    </div>
+  </section>
+  <section class="recipes">
+    <h2>How does AgentMesh work?</h2>
+    <div class="cards">
+    {% for slug in ["tools","architecture","checkpointing"] %}
+      {% set guide = get_page(path="docs/" ~ slug ~ ".md") %}
+      <a href="{{ guide.permalink }}"><span class="mono">0{{ loop.index }} / {{ guide.extra.group }}</span><h3>{{ guide.title }} ↗</h3><p>{{ guide.description }}</p></a>
+    {% endfor %}
+    </div>
+  </section>
+  <section class="answers">
+    <h2>Common questions</h2>
+    <div>
+      <details open><summary>Do I need a model provider?</summary><p>No. You can run plain Go nodes or a scripted model locally. For live inference, use a <a href="{{ get_url(path='@/docs/models.md') }}">model adapter</a> and configure the provider in your application.</p></details>
+      <details><summary>What happens when two branches finish together?</summary><p>Each node reads the previous step. The graph commits successful writes in node-name order, then activates each destination once for the next step. <a href="{{ get_url(path='@/docs/fundamentals.md') }}">Follow a parallel step</a>.</p></details>
+      <details><summary>Can a workflow continue after a restart?</summary><p>Yes. Configure persistent storage and a unique run ID. Rebuild the graph and resume from its saved position. Protect external effects with idempotency keys. <a href="{{ get_url(path='@/docs/checkpointing.md') }}">Read the recovery guide</a>.</p></details>
+    </div>
+  </section>
+</main>
+{% endblock %}

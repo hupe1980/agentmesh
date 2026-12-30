@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/hupe1980/agentmesh/pkg/agent"
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	"github.com/hupe1980/agentmesh/pkg/message"
-	"github.com/hupe1980/agentmesh/pkg/model"
-	"github.com/hupe1980/agentmesh/pkg/model/openai"
-	"github.com/hupe1980/agentmesh/pkg/schema"
+	"github.com/hupe1980/agentmesh/agent"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
+	"github.com/hupe1980/agentmesh/model"
+	"github.com/hupe1980/agentmesh/model/openai"
+	"github.com/hupe1980/agentmesh/schema"
 )
 
 // MovieReview represents a structured movie review with rating and analysis
@@ -28,7 +28,7 @@ type MovieReview struct {
 // ProductAnalysis represents structured product analysis with categorization
 type ProductAnalysis struct {
 	ProductName string   `json:"product_name" jsonschema:"required,description=Name of the product"`
-	Category    string   `json:"category" jsonschema:"required,enum=electronics|clothing|food|home|other,description=Product category"`
+	Category    string   `json:"category" jsonschema:"required,enum=electronics,enum=clothing,enum=food,enum=home,enum=other,description=Product category"`
 	Price       float64  `json:"price" jsonschema:"required,minimum=0,description=Price in USD"`
 	Features    []string `json:"features" jsonschema:"description=Key product features"`
 	Rating      float64  `json:"rating" jsonschema:"required,minimum=0,maximum=5,description=Overall rating out of 5"`

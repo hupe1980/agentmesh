@@ -2,115 +2,47 @@ name: CI
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [main, develop]
   pull_request:
-    branches: [ main, develop ]
+    branches: [main, develop]
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
   test:
-    name: Test
+    name: Go ${{ matrix.go }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       matrix:
-        go-version: ['1.24.x', '1.25.x']
-    
+        go: ['1.26.10', '1.27.x']
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: ${{ matrix.go-version }}
-          cache: true
-      
-      - name: Download dependencies
-        run: go mod download
-      
-      - name: Run tests
-        run: go test -v -race -coverprofile=coverage.out -covermode=atomic ./...
-      
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          file: ./coverage.out
-          flags: unittests
-          name: codecov-agentmesh
-        continue-on-error: true
+          go-version: ${{ matrix.go }}
+      - run: go mod download && go mod verify
+      - run: bash tool/wasm/testdata/build.sh
+      - run: go build ./...
+      - run: go test -tags=storage -race -count=1 -timeout=8m ./...
 
-  lint:
-    name: Lint
+  quality:
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 20
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: '1.24.x'
-          cache: true
-      
-      - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v8
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          args: ./pkg/... ./internal/... --config=.golangci.yml --timeout=5m
-          version: v2.7.2
-
-  security:
-    name: Security Scan
-    runs-on: ubuntu-latest
-    
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      
-      - name: Set up Go
-        uses: actions/setup-go@v5
+          go-version: '1.27.x'
+      - run: go vet -tags=storage ./...
+      - uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
-          go-version: '1.24.x'
-          cache: true
-      
-      - name: Run gosec
-        uses: securego/gosec@master
-        with:
-          args: '-no-fail -fmt sarif -out results.sarif ./...'
-      
-      - name: Run govulncheck
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
-          govulncheck ./... || echo "govulncheck reported vulnerabilities (see above)"
-        continue-on-error: true
-
-  build:
-    name: Build
-    runs-on: ubuntu-latest
-    
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.24.x'
-          cache: true
-      
-      - name: Build
-        run: go build -v ./...
-      
-      - name: Build examples
-        run: |
-          for dir in examples/*/; do
-            # Skip directories without Go files at the top level
-            if ! ls "$dir"*.go >/dev/null 2>&1; then
-              echo "Skipping $dir (no Go files)"
-              continue
-            fi
-            echo "Building $dir"
-            (cd "$dir" && go build -v .)
-          done
+          args: --build-tags=storage --timeout=5m ./...
+          version: v2.16.0
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

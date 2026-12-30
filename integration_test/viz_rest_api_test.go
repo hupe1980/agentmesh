@@ -15,13 +15,13 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
-	"github.com/hupe1980/agentmesh/pkg/agent"
-	"github.com/hupe1980/agentmesh/pkg/checkpoint"
-	"github.com/hupe1980/agentmesh/pkg/graph"
-	"github.com/hupe1980/agentmesh/pkg/message"
-	"github.com/hupe1980/agentmesh/pkg/model"
-	"github.com/hupe1980/agentmesh/pkg/testutil"
-	"github.com/hupe1980/agentmesh/pkg/viz"
+	"github.com/hupe1980/agentmesh/agent"
+	"github.com/hupe1980/agentmesh/checkpoint"
+	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
+	"github.com/hupe1980/agentmesh/model"
+	"github.com/hupe1980/agentmesh/testutil"
+	"github.com/hupe1980/agentmesh/viz"
 ) // TestVizServerRESTEndpoints tests all REST API endpoints end-to-end
 func TestVizServerRESTEndpoints(t *testing.T) {
 	t.Parallel()
