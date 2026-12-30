@@ -27,7 +27,7 @@ func TestChat(t *testing.T) {
 		}
 		received <- raw
 		_, _ = fmt.Fprintln(w, `{"message":{"content":"hi"},"done":false}`)
-		_, _ = fmt.Fprintln(w, `{"message":{"tool_calls":[{"id":"c2","function":{"name":"deliver","arguments":{"id":9007199254740993}}}]},"done":true,"eval_count":2,"prompt_eval_count":5}`)
+		_, _ = fmt.Fprintln(w, `{"message":{"tool_calls":[{"id":"c2","function":{"name":"deliver","arguments":{"id":9007199254740993}}}]},"done":true,"done_reason":"stop","eval_count":2,"prompt_eval_count":5}`)
 	}))
 	defer server.Close()
 	m := NewModel(WithHTTPClient(server.Client()), WithBaseURL(server.URL), WithSeed(3), WithModel("test"))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,7 +18,7 @@ var _ tool.Tool = (*Tool)(nil)
 
 // Args defines the JSON schema for the Docker tool input.
 type Args struct {
-	Command string `json:"command" jsonschema:"required,description=The command to execute in the container"`
+	Command []string `json:"command" jsonschema:"required,description=Exact allowed Docker command and arguments in order"`
 }
 
 // Options configures a Docker tool.
@@ -32,9 +33,8 @@ type Options struct {
 	// Default is "none" for maximum isolation.
 	NetworkMode string
 
-	// AllowedCommands restricts which commands can be executed (optional).
-	// If set, only commands starting with one of these prefixes are allowed.
-	AllowedCommands []string
+	// AllowedCommands contains the complete argument vectors permitted for this image.
+	AllowedCommands [][]string
 
 	// MemoryLimit in bytes (default: 256MB)
 	MemoryLimit int64
@@ -42,7 +42,7 @@ type Options struct {
 	// CPUQuota (100000 = 1 CPU, default: 50000 = 0.5 CPU)
 	CPUQuota int64
 
-	// PullImage pulls the image before first use
+	// PullImage pulls the image before each run
 	PullImage bool
 
 	// User sets the user inside the container (e.g., "1000:1000")
@@ -77,12 +77,10 @@ func WithNetworkMode(mode string) Option {
 	}
 }
 
-// WithAllowedCommands restricts which commands can be executed.
-// Only commands starting with one of these prefixes are allowed.
-func WithAllowedCommands(commands ...string) Option {
-	return func(o *Options) {
-		o.AllowedCommands = commands
-	}
+// WithAllowedCommands permits exact Docker command vectors. The image
+// determines the entrypoint. Review it together with each allowed vector.
+func WithAllowedCommands(commands ...[]string) Option {
+	return func(o *Options) { o.AllowedCommands = commands }
 }
 
 // WithMemoryLimit sets the container memory limit in bytes.
@@ -131,20 +129,8 @@ type Tool struct {
 	schema map[string]any
 }
 
-// NewTool creates a new Docker tool.
-//
-// Parameters:
-//   - name: Tool name exposed to the LLM (snake_case recommended)
-//   - image: Docker image to use (e.g., "python:3.12-slim")
-//   - optFns: Functional options for configuration
-//
-// Example:
-//
-//	tool, err := docker.NewTool("python_exec", "python:3.12-slim",
-//	    docker.WithDescription("Execute Python code"),
-//	    docker.WithTimeout(30*time.Second),
-//	    docker.WithNetworkMode("none"),
-//	)
+// NewTool creates a Docker tool. Supply at least one exact command with
+// [WithAllowedCommands]. Use [Runner] for application-controlled commands.
 func NewTool(name, image string, optFns ...Option) (*Tool, error) {
 	if err := validate.All(
 		validate.NotEmpty(name, "tool name"),
@@ -164,6 +150,17 @@ func NewTool(name, image string, optFns ...Option) (*Tool, error) {
 		fn(&opts)
 	}
 
+	if len(opts.AllowedCommands) == 0 {
+		return nil, ErrCommandDenied
+	}
+	allowed := make([][]string, len(opts.AllowedCommands))
+	for i, command := range opts.AllowedCommands {
+		if len(command) == 0 || strings.TrimSpace(command[0]) == "" {
+			return nil, ErrEmptyCommand
+		}
+		allowed[i] = slices.Clone(command)
+	}
+	opts.AllowedCommands = allowed
 	runner, err := NewRunner()
 	if err != nil {
 		return nil, err
@@ -210,25 +207,17 @@ func (t *Tool) Call(ctx context.Context, argsJSON string) (any, error) {
 		return nil, fmt.Errorf("docker/tool: invalid arguments: %w", err)
 	}
 
-	// Validate command if restrictions are set
-	if len(t.opts.AllowedCommands) > 0 {
-		if !t.isCommandAllowed(args.Command) {
-			return nil, fmt.Errorf("docker/tool: command not allowed: %s", args.Command)
-		}
-	}
-
-	// Parse command into args
-	cmdParts := strings.Fields(args.Command)
-	if len(cmdParts) == 0 {
+	if len(args.Command) == 0 {
 		return nil, ErrEmptyCommand
 	}
-
+	if !slices.ContainsFunc(t.opts.AllowedCommands, func(allowed []string) bool { return slices.Equal(allowed, args.Command) }) {
+		return nil, ErrCommandDenied
+	}
 	result, err := t.runner.Run(ctx, Config{
 		Image:       t.image,
-		Command:     cmdParts,
+		Command:     args.Command,
 		Timeout:     t.opts.Timeout,
 		NetworkMode: t.opts.NetworkMode,
-		AutoRemove:  false, // Must be false - runner handles cleanup after log retrieval
 		MemoryLimit: t.opts.MemoryLimit,
 		CPUQuota:    t.opts.CPUQuota,
 		PullImage:   t.opts.PullImage,
@@ -250,24 +239,6 @@ func (t *Tool) Call(ctx context.Context, argsJSON string) (any, error) {
 	}
 
 	return output, nil
-}
-
-// isCommandAllowed checks if the command is in the allowed list.
-func (t *Tool) isCommandAllowed(cmd string) bool {
-	parts := strings.Fields(cmd)
-	if len(parts) == 0 {
-		return false
-	}
-
-	cmdBase := parts[0]
-
-	for _, allowed := range t.opts.AllowedCommands {
-		if cmdBase == allowed || strings.HasPrefix(cmd, allowed) {
-			return true
-		}
-	}
-
-	return false
 }
 
 // Close releases resources associated with the tool.

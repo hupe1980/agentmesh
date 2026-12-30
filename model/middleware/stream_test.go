@@ -243,3 +243,33 @@ func TestRetryTransportBudget(t *testing.T) {
 	require.Empty(t, errs)
 	require.Equal(t, 4, attempts)
 }
+
+func TestTerminalRetry(t *testing.T) {
+	for _, order := range []bool{false, true} {
+		for _, terminal := range []bool{false, true} {
+			calls := 0
+			next := model.WrapFunc(func(context.Context, *model.Request) iter.Seq2[*model.Response, error] {
+				return func(yield func(*model.Response, error) bool) {
+					calls++
+					if calls == 1 {
+						if terminal {
+							yield(nil, &model.IncompleteResponseError{Kind: model.IncompleteLimit})
+						} else {
+							yield(nil, errors.New("temporary"))
+						}
+						return
+					}
+					yield(&model.Response{Message: message.NewAIMessageFromText(`{"name":"ok"}`)}, nil)
+				}
+			})
+			_, err := model.Last(withRetries(next, order).Generate(t.Context(), schemaRequest(t, 3)))
+			if terminal {
+				require.ErrorIs(t, err, model.ErrNoResponse)
+				require.Equal(t, 1, calls)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 2, calls)
+			}
+		}
+	}
+}

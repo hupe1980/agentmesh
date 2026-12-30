@@ -2,6 +2,8 @@ package retrieval
 
 import (
 	"context"
+	"math"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -141,4 +143,77 @@ func TestChainedReranker(t *testing.T) {
 	require.Len(t, result, 2)
 	assert.Equal(t, "C", result[0].PageContent)
 	assert.Equal(t, "B", result[1].PageContent)
+}
+
+func TestRankingInputs(t *testing.T) {
+	boost := NewBoostReranker("tag", map[any]float64{
+		"priority": 2, "invalid": math.Inf(1), nil: 10,
+	}, 0)
+	scorer := func(score float64) Reranker {
+		return NewScoreReranker(func(context.Context, string, Document) (float64, error) {
+			return score, nil
+		})
+	}
+	doc := func(score float64, tag any) Document {
+		return Document{Score: score, Metadata: map[string]any{"tag": tag}}
+	}
+	for _, tc := range []struct {
+		name   string
+		ranker Reranker
+		doc    Document
+		want   string
+	}{
+		{"map", boost, doc(1, map[string]string{"private": "marker"}), "comparable"},
+		{"list", boost, doc(1, []string{"private"}), "comparable"},
+		{"nested list", boost, doc(1, struct{ K any }{[]byte("private")}), "comparable"},
+		{"overflow", boost, doc(math.MaxFloat64, "priority"), "non-finite"},
+		{"factor", boost, doc(1, "invalid"), "non-finite"},
+		{"default factor", NewBoostReranker("tag", nil, math.NaN()), doc(1, nil), "non-finite"},
+		{"negative infinity", boost, doc(math.Inf(-1), nil), "non-finite"},
+		{"invalid input", scorer(1), doc(math.NaN(), nil), "non-finite"},
+		{"invalid output", scorer(math.Inf(1)), doc(0, nil), "non-finite"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.ranker.Rerank(t.Context(), "query", []Document{tc.doc})
+			require.ErrorContains(t, err, tc.want)
+			require.NotContains(t, err.Error(), "private")
+			require.Nil(t, got)
+		})
+	}
+	t.Run("null and absent use default", func(t *testing.T) {
+		docs := []Document{doc(-2, "priority"), doc(-3, nil), {Score: -1}}
+		got, err := boost.Rerank(t.Context(), "", docs)
+		require.NoError(t, err)
+		require.Equal(t, []Document{{Score: -1}, doc(-3, nil), doc(-4, "priority")}, got)
+		require.Equal(t, -2.0, docs[0].Score)
+	})
+	t.Run("ties retain input order", func(t *testing.T) {
+		var docs []Document
+		for i := range 50 {
+			docs = append(docs, Document{ID: strconv.Itoa(i), Score: float64(i % 2)})
+		}
+		for _, ranker := range []Reranker{boost, NewScoreReranker(func(_ context.Context, _ string, d Document) (float64, error) {
+			return d.Score, nil
+		})} {
+			got, err := ranker.Rerank(t.Context(), "", docs)
+			require.NoError(t, err)
+			for i := range 25 {
+				require.Equal(t, docs[2*i+1], got[i])
+				require.Equal(t, docs[2*i], got[i+25])
+			}
+		}
+	})
+	t.Run("cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ranker := NewScoreReranker(func(context.Context, string, Document) (float64, error) {
+			cancel()
+			return 1, nil
+		})
+		for _, r := range []Reranker{ranker, boost} {
+			got, err := r.Rerank(ctx, "", []Document{{}})
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, got)
+		}
+	})
 }

@@ -30,7 +30,7 @@ func (ac *AnalyticsCollector) CollectRunAnalytics(runID string) (*RunAnalytics, 
 	}
 
 	events := run.Events
-	if len(events) == 0 {
+	if len(events) == 0 && !run.Truncated {
 		return nil, nil
 	}
 

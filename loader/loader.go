@@ -43,7 +43,7 @@ func (d Document) WithMetadata(key string, value any) Document {
 func (d Document) WithSource(source string) Document {
 	return Document{
 		Content:  d.Content,
-		Metadata: d.Metadata,
+		Metadata: maps.Clone(d.Metadata),
 		Source:   source,
 	}
 }

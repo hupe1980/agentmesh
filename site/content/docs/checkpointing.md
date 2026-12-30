@@ -9,6 +9,8 @@ example = "human_approval"
 
 ## Configure storage
 
+Use a persistent store to resume a job after a restart. The in-memory store below lasts only for the life of the process. A scheduled deadline uses checkpoint format 4. Other records use format 3. Keep incompatible formats in separate stores.
+
 Configure the builder before calling `Build`. Use a fresh run ID for each independent job. A persistent `Run` checks the store and returns `graph.ErrRunExists` if the ID already has saved progress.
 
 ```go
@@ -32,6 +34,70 @@ A mismatch returns `graph.ErrIncompatibleCheckpoint` before any node runs.
 For recovery after a process exit, use a durable store such as
 `sqlcp.NewSQLiteCheckpointer(ctx, db)`. Import `checkpoint/sql` as `sqlcp`.
 The in-memory store lasts only for the life of the process.
+
+## Inspect a job after restart
+
+Authorize the caller for the run ID first. Rebuild the graph with the same
+workflow revision and store. `Inspect` loads the latest checkpoint once,
+checks its workflow, position and registered keys, and reports the phase, step, remaining allowance and any saved deadline.
+It skips typed state decoding, managed resources, guards and execution.
+
+```go
+summary, err := g.Inspect(ctx, runID)
+if err != nil {
+    return err
+}
+fmt.Printf("%s at step %d (%d steps left)\n",
+    summary.Phase, summary.Superstep, summary.RemainingSteps)
+```
+
+| Saved phase | Meaning |
+| --- | --- |
+| `waiting` | The successor has a saved deadline. It may already be due |
+| `frontier` | Successors remain. Dispatch needs a positive step allowance |
+| `prepared` | A completed step awaits settlement. Resume can apply its saved writes |
+| `before_review` | A group awaits input or approval before execution |
+| `after_review` | The group already ran and awaits a decision |
+| `denied` | A reviewer ended the job |
+| `reconciliation_required` | A reviewed batch may have run. Wait for the worker and check the receiver |
+| `closed` | An operator recorded an external resolution |
+| `finished` | The turn completed successfully |
+
+Only the latest record controls recovery. An older unresolved batch can
+remain in a finished job's history. A missing job returns
+`graph.ErrCheckpointNotFound`. Treat incompatible, invalid or failed reads
+as errors. A summary can become stale while a worker is running. Before
+acting, settle the writer, acquire exclusive ownership and recheck the
+original displayed review against the current checkpoint.
+
+[Recover a SQLite job across process exits](https://github.com/hupe1980/agentmesh/blob/v0.3.0/examples/recovery/README.md)
+to see how a lost response and a receiver receipt affect closure.
+
+## Schedule a follow-up
+
+Return `graph.Cmd().WaitUntil(due).To("followup")` from a single scheduling
+node. Configure checkpoint storage. Use a separate step for parallel work,
+reviewed dispatch or an after-review. The deadline applies to the whole next step.
+
+```go
+_, err := graph.Collect(g.Resume(ctx, runID))
+var wait *graph.WaitError
+if errors.As(err, &wait) {
+    return scheduleWakeup(runID, wait.Until)
+}
+return err
+```
+
+Handle the same error on the initial `Run`. A committed wait releases the
+worker. Your scheduler owns delivery. To recover a missed notification, inspect
+known jobs and use `summary.WaitUntil` for `graph.PhaseWaiting`. Authorize the
+job and hold its writer lock through each resume. Timers never enter the review queue.
+
+An early resume of a committed wait returns the same UTC deadline without a
+write or step. At or after it, normal guards and remaining step limits apply.
+Run middleware can still execute. Keep host clocks synchronized. `WithClock`
+on the builder allows a controlled clock for tests.
+[Try a SQLite restart](https://github.com/hupe1980/agentmesh/tree/v0.3.0/examples/scheduled_followup).
 
 ## How many steps remain after resume?
 
@@ -65,12 +131,17 @@ return err
 | --- | --- |
 | Delayed decision for an old pause | `graph.ErrStaleApproval`. Reload the request for a fresh review |
 | Missing decision | Another `*graph.InterruptError` listing pending nodes |
-| `graph.ApprovalRejected` | `graph.ErrApprovalRejected`. The protected action does not start. The saved pause remains available for review |
+| Defer | Send nothing. The same pause remains pending |
+| Deny the group | Call `g.Reject(ctx, runID, pauseID, reviewerID)`. A later bare resume returns `graph.ErrApprovalRejected` |
 | Before-pause approved | Run the saved group, including unguarded siblings |
 | After-pause approved | Continue at the saved successors |
 | Completed run | No work or messages on ordinary resume |
 | Missing run | `graph.ErrCheckpointNotFound` |
 | Store fails | A wrapped error by default. Saving a pause is mandatory |
+
+`Reject` runs immediately and ends the job. A before-pause stops the whole group,
+including unguarded siblings. An after-pause preserves completed effects.
+A denied job cannot continue. A repeated decision returns `graph.ErrStaleApproval`.
 
 Use the pause ID the reviewer saw. Fetching a new ID at submission time
 could approve a different action. With a configured store, `Resume` loads
@@ -81,18 +152,62 @@ the latest snapshot. Use `WithCheckpoint` only for host-managed snapshots.
 Pass `agent.WithToolReview` to `agent.NewReAct`. Provide the store, a
 `checkpoint.Workflow` and an `Authorize` function. Start the job with
 `graph.WithRunID("order-7")`. Each proposed tool batch pauses before the first call.
+Use [`ValidateBatch`](@/docs/agents.md#review-before-dispatch) to check rules
+across calls, such as a single shipment per order.
 
-1. Authenticate the reviewer and load the authorized run. Use `agent.PendingToolCalls(cp)`
-   to display **every** call ID, name and argument string in order. Retain the displayed pause ID.
-2. Submit one decision with `graph.WithApproval(cp.PauseID, cp.PausedNodes[0], decision)`.
-   Rejection blocks this attempt. The host decides whether to close the request permanently.
-3. The host policy runs again before dispatch. Return an error for disallowed calls.
-   For allowed calls return a stable, non-secret scope and tool revision, such as
-   `shop-7/label-v2`. A changed scope, definition or request invalidates approval.
+1. Authorize the operator and job before loading the checkpoint. Display every
+   ID, name and argument string from `agent.PendingToolCalls(cp)` in order.
+   Keep the displayed pause ID with the decision.
+2. To approve, set `decision.User` to the authenticated reviewer ID (1–128 UTF-8 bytes,
+   no surrounding whitespace or controls). Submit `graph.WithApproval(cp.PauseID, "tool", decision)`
+   on resume. To deny, use `Reject`.
+3. The host policy runs again before dispatch. Refuse disallowed calls. For
+   allowed calls return a stable, non-secret scope and tool revision such as
+   `shop-7/label-v2`. A change to the request, scope or tool invalidates approval.
 
-Reviewed calls run sequentially. Reconcile earlier effects if a later call
-fails. Protect checkpoint contents and keep credentials out of arguments.
-[Run the offline example](https://github.com/hupe1980/agentmesh/blob/v0.2.0/examples/reviewed_tools/main.go).
+Reviewed ReAct batches run sequentially. The graph consumes approval in
+storage before the first send. Recovery cannot dispatch that batch again.
+A crash before sending can leave **zero** effects. A lost response can
+leave a completed effect. Give each action its own stable business key.
+
+### Will a review fit in storage?
+
+For a store implementing `checkpoint.SizedStore`, the graph checks room for
+denial before exposing a pause and room for outcomes and closure before
+consuming tool approval. DynamoDB checks the encoded item locally. Keep
+the storage limit and envelope settings stable throughout the job.
+
+`checkpoint.ErrTooLarge` and `checkpoint.ErrSizeUnknown` indicate local
+refusals. A store wrapper must forward the size check and include its own
+overhead. The built-in wrapper rejects unknown expansion over a declared
+limit. A store with no declared limit has no reservation. Existing jobs and
+future results can still exceed capacity. Check the latest head and any
+receiver receipts before moving an oversized job to larger storage.
+
+## Resolve a stopped batch
+
+Keep a single writer per run through iterator cleanup. Wait for the worker and
+any outstanding writes to settle. After `graph.ErrReviewSave`, cancellation or
+a crash, reload the latest checkpoint using a live context. A lost acknowledgement
+can hide a successful save.
+
+- **Pending** — Recheck the displayed request before accepting a decision.
+- **Reconciliation required** — `graph.ErrReconciliationRequired` or a latest
+  `cp.Stop.Kind == checkpoint.StopReconcile` means the batch may have run.
+  Use `agent.UnresolvedToolCalls(cp)` to match each call to the receiver's records.
+  Returned, failed, unknown and skipped describe local execution. If no statuses
+  could be saved, every call reads as unknown.
+- **Resolved externally** — After checking receipts and settling outstanding work,
+  call `g.CloseReview(ctx, runID, cp.Stop.PauseID, reviewerID, "case-7")` once.
+  Use an opaque case ID of 1–128 ASCII letters, digits, dots, underscores or hyphens.
+  The job stays closed. A bare resume returns `graph.ErrReviewClosed`.
+
+Only the latest head controls recovery. A newer prepared step supersedes the
+consumed approval and can resume normally. Older steps may still show the stop.
+Protect checkpoints and keep credentials out of arguments.
+
+[Try the offline receipt example](https://github.com/hupe1980/agentmesh/blob/v0.3.0/examples/reviewed_tools/main.go)
+with `go run ./examples/reviewed_tools reconcile` from a checkout.
 
 ## Collect input or start a new turn
 
@@ -124,17 +239,27 @@ request. The shipping service must record the key and the shipment together,
 return the existing receipt on an identical retry and reject a different request
 under the same key. A second shipment needs a new key.
 
-A crash between acceptance and the next save can produce two requests.
-In the [process recovery test](https://github.com/hupe1980/agentmesh/blob/v0.2.0/integration_test/process_recovery_test.go),
+In a regular graph node, a crash between acceptance and the next save can produce two requests.
+In the [process recovery test](https://github.com/hupe1980/agentmesh/blob/v0.3.0/integration_test/process_recovery_test.go),
 the receiver creates one shipment with deduplication and two without it.
 The pause ID identifies a review and can change independently of the shipment.
 
 ## Triage pending reviews
 
 `ListPendingApprovals` shows at most one group per run, ordered by the
-earliest pending request. Only the latest step qualifies. DynamoDB scans
+earliest pending request. Only the latest step qualifies. Track jobs awaiting
+reconciliation separately by run ID. DynamoDB scans
 keys and pending flags, so keep listing off the request path. Recheck
 the current pause before accepting a decision.
+
+### Speed up a sparse review queue
+
+On SQLite or PostgreSQL, an administrator can call `store.EnsurePendingIndex(ctx)`
+during a maintenance window. Creation can block writers. Repeated setup verifies
+the index and returns `sqlcp.ErrPendingIndexConflict` for an incompatible definition.
+The index adds write cost and helps most when few rows are pending. Measure with
+your own mix of updates and historical pauses before enabling it. Continue to
+authorize every job and reload the current head before acting.
 
 ## Store and inspect history
 
@@ -143,7 +268,7 @@ the current pause before accepting a decision.
 - SQL replaces the payload and pending flag together at `(run_id, superstep)`.
   Reopen a graph with matching node names and typed keys.
 - `List` returns newest steps first. `LoadAtSuperstep` reads a single step.
-  `GetApprovalHistory` collects saved decisions. Log rejected attempts separately.
+  `GetApprovalHistory` collects saved decisions. Log stale submissions separately.
 - DynamoDB deletes oldest steps first. If deletion stops midway, retry under
   the same writer. History may be shorter. Earlier pauses stay superseded.
 - Encrypted readers require protected records. AWS KMS wraps a per-record data

@@ -19,9 +19,7 @@ type WorkerAgent struct {
 // supervisorOptions holds internal configuration for a supervisor agent.
 type supervisorOptions struct {
 	commonOptions
-	workers        []WorkerAgent
-	maxAttempts    int
-	validateResult bool
+	workers []WorkerAgent
 }
 
 // SupervisorOption configures a supervisor agent.
@@ -49,21 +47,6 @@ func WithWorker(name, description string, agent *graph.Graph) SupervisorOption {
 	})
 }
 
-// WithWorkerMaxAttempts sets the total attempts per handoff, including the first.
-// The default is one. Increase it only for workers that can safely repeat.
-func WithWorkerMaxAttempts(attempts int) SupervisorOption {
-	return supervisorOptionFunc(func(c *supervisorOptions) {
-		c.maxAttempts = attempts
-	})
-}
-
-// WithWorkerValidation enables validation of worker results.
-func WithWorkerValidation(validate bool) SupervisorOption {
-	return supervisorOptionFunc(func(c *supervisorOptions) {
-		c.validateResult = validate
-	})
-}
-
 // generateDefaultSupervisorInstructions creates default instructions based on available workers.
 func generateDefaultSupervisorInstructions(workers []WorkerAgent) string {
 	instructions := "You are a supervisor that routes questions to specialist agents.\n\n"
@@ -83,7 +66,8 @@ func generateDefaultSupervisorInstructions(workers []WorkerAgent) string {
 }
 
 // NewSupervisor creates a supervisor agent that delegates work to specialized worker agents.
-// The supervisor uses a model to decide which worker should handle each request.
+// A model selects the workers and may request multiple handoffs. Each
+// handoff runs its worker once and requires a completed text answer.
 //
 // Returns a *graph.Graph that enables type-safe composition with other agents.
 // Worker agents must also be *graph.Graph.
@@ -95,26 +79,13 @@ func generateDefaultSupervisorInstructions(workers []WorkerAgent) string {
 //	    agent.WithWorker("math", "Math expert", mathAgent),
 //	    agent.WithWorker("code", "Programming expert", codeAgent),
 //	    agent.WithInstructions("Route to specialists"),
-//	    agent.WithWorkerMaxAttempts(2),
 //	)
 func NewSupervisor(mdl model.Model, opts ...SupervisorOption) (*graph.Graph, error) {
 	if err := validate.NotNil(mdl, "model"); err != nil {
 		return nil, err
 	}
 
-	config := supervisorOptions{
-		commonOptions: commonOptions{
-			instructions:    nil,
-			maxIterations:   10,
-			nodeMiddleware:  nil,
-			runMiddleware:   nil,
-			modelMiddleware: nil,
-			toolMiddleware:  nil,
-		},
-		workers:     make([]WorkerAgent, 0),
-		maxAttempts: 1,
-	}
-
+	config := supervisorOptions{commonOptions: defaultReActOptions().commonOptions}
 	for _, opt := range opts {
 		opt.applySupervisor(&config)
 	}
@@ -131,14 +102,7 @@ func NewSupervisor(mdl model.Model, opts ...SupervisorOption) (*graph.Graph, err
 			return nil, fmt.Errorf("supervisor: worker %q has nil agent", worker.Name)
 		}
 
-		// HandoffToAgent will add the "handoff_to_" prefix, so pass the worker name directly
-		handoffTool, err := tool.HandoffToAgent(
-			worker.Name,
-			worker.Description,
-			worker.Agent,
-			tool.WithMaxAttempts(config.maxAttempts),
-			tool.WithValidation(config.validateResult),
-		)
+		handoffTool, err := tool.HandoffToAgent(worker.Name, worker.Description, worker.Agent)
 		if err != nil {
 			return nil, fmt.Errorf("supervisor: failed to create handoff tool for %q: %w", worker.Name, err)
 		}
@@ -146,41 +110,11 @@ func NewSupervisor(mdl model.Model, opts ...SupervisorOption) (*graph.Graph, err
 		handoffTools = append(handoffTools, handoffTool)
 	}
 
-	// Build supervisor agent options
-	reactOpts := []ReActOption{
-		WithTools(handoffTools...),
-		WithMaxIterations(config.maxIterations),
-		WithStreaming(config.streaming),
-		WithOutputSchema(config.outputSchema),
+	if config.instructions == nil {
+		instructions := NewInstructions(generateDefaultSupervisorInstructions(config.workers))
+		config.instructions = &instructions
 	}
-
-	// Forward middleware from commonOptions
-	if len(config.nodeMiddleware) > 0 {
-		reactOpts = append(reactOpts, WithNodeMiddleware(config.nodeMiddleware...))
-	}
-
-	if len(config.runMiddleware) > 0 {
-		reactOpts = append(reactOpts, WithRunMiddleware(config.runMiddleware...))
-	}
-
-	if len(config.modelMiddleware) > 0 {
-		reactOpts = append(reactOpts, WithModelMiddleware(config.modelMiddleware...))
-	}
-
-	if len(config.toolMiddleware) > 0 {
-		reactOpts = append(reactOpts, WithToolMiddleware(config.toolMiddleware...))
-	}
-
-	// Add instructions if provided, otherwise generate default
-	if config.instructions != nil {
-		reactOpts = append(reactOpts, reActOptionFunc(func(o *reActOptions) {
-			o.instructions = config.instructions
-		}))
-	} else {
-		// Generate default supervisor instructions
-		defaultInstructions := generateDefaultSupervisorInstructions(config.workers)
-		reactOpts = append(reactOpts, WithInstructions(defaultInstructions))
-	}
-
-	return NewReAct(mdl, reactOpts...)
+	return NewReAct(mdl, WithTools(handoffTools...), reActOptionFunc(func(o *reActOptions) {
+		o.commonOptions = config.commonOptions
+	}))
 }

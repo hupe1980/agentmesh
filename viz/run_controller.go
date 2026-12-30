@@ -22,17 +22,29 @@ type RunStatus string
 
 // Run status constants define the possible states of a graph execution.
 const (
-	StatusPending   RunStatus = "pending"   // Run has not yet started
-	StatusRunning   RunStatus = "running"   // Run is currently executing
-	StatusPaused    RunStatus = "paused"    // Run is paused (for human-in-loop)
-	StatusCompleted RunStatus = "completed" // Run finished successfully
-	StatusFailed    RunStatus = "failed"    // Run failed with an error
-	StatusCanceled  RunStatus = "canceled"  // Run was canceled by user
+	StatusPending                RunStatus = "pending"                 // Run has not yet started
+	StatusRunning                RunStatus = "running"                 // Run is currently executing
+	StatusWaiting                RunStatus = "waiting"                 // The host schedules a wake-up.
+	StatusPaused                 RunStatus = "paused"                  // Run is paused (for human-in-loop)
+	StatusDenied                 RunStatus = "denied"                  // Reviewer stopped the workflow
+	StatusReconciliationRequired RunStatus = "reconciliation_required" // Host must check external effects
+	StatusClosed                 RunStatus = "closed"                  // Host closed the case without resuming
+	StatusCompleted              RunStatus = "completed"               // Run finished successfully
+	StatusFailed                 RunStatus = "failed"                  // Run failed with an error
+	StatusCanceled               RunStatus = "canceled"                // Run was canceled by user
 )
+
+func (s RunStatus) reviewStopped() bool {
+	return s == StatusDenied || s == StatusReconciliationRequired || s == StatusClosed
+}
 
 // NewRunController creates a new run controller.
 func NewRunController(runID string, runnable Runnable) *RunController {
-	ctx, cancel := context.WithCancel(context.Background())
+	return newRunController(context.Background(), runID, runnable)
+}
+
+func newRunController(parent context.Context, runID string, runnable Runnable) *RunController {
+	ctx, cancel := context.WithCancel(parent)
 	return &RunController{
 		runID:    runID,
 		runnable: runnable,

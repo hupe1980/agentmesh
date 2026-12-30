@@ -3,6 +3,7 @@ package amazonbedrock
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -160,4 +161,57 @@ func TestRetriever_Retrieve(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBedrockLocations(t *testing.T) {
+	text := &types.RetrievalResultContent{Text: aws.String("text")}
+	client := &mockBedrockAgentRuntimeClient{outputs: []*bedrockagentruntime.RetrieveOutput{
+		{NextToken: aws.String("page-2")},
+		{RetrievalResults: []types.KnowledgeBaseRetrievalResult{
+			{Content: text, Location: &types.RetrievalResultLocation{
+				Type:        types.RetrievalResultLocationTypeWeb,
+				WebLocation: &types.RetrievalResultWebLocation{Url: aws.String("https://example.org/")},
+			}},
+			{Content: text, Location: &types.RetrievalResultLocation{
+				Type:       types.RetrievalResultLocationTypeS3,
+				S3Location: &types.RetrievalResultS3Location{Uri: aws.String("s3://bucket/doc")},
+			}},
+			{Content: text},
+			{Content: text, Location: &types.RetrievalResultLocation{Type: types.RetrievalResultLocationTypeS3}},
+			{Content: nil},
+			{Content: &types.RetrievalResultContent{Type: types.RetrievalResultContentTypeImage, Text: aws.String("skip")}},
+			{Content: &types.RetrievalResultContent{Text: aws.String("  ")}},
+		}},
+	}}
+	got, err := NewRetriever(client, "kb").Retrieve(t.Context(), "query")
+	require.NoError(t, err)
+	require.Equal(t, []retrieval.Document{
+		{PageContent: "text", Metadata: map[string]any{"location": "https://example.org/"}},
+		{PageContent: "text", Metadata: map[string]any{"location": "s3://bucket/doc"}},
+		{PageContent: "text"},
+		{PageContent: "text"},
+	}, got)
+	require.Len(t, client.calls, 2)
+	require.Equal(t, "page-2", aws.ToString(client.calls[1].NextToken))
+
+	for name, last := range map[string]*bedrockagentruntime.RetrieveOutput{
+		"missing page":     nil,
+		"repeated token":   {NextToken: aws.String("token")},
+		"non-finite score": {RetrievalResults: []types.KnowledgeBaseRetrievalResult{{Content: text, Score: aws.Float64(math.NaN())}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := &mockBedrockAgentRuntimeClient{outputs: []*bedrockagentruntime.RetrieveOutput{
+				{RetrievalResults: []types.KnowledgeBaseRetrievalResult{{Content: text}}, NextToken: aws.String("token")},
+				last,
+			}}
+			got, err := NewRetriever(client, "kb").Retrieve(t.Context(), "query")
+			require.Error(t, err)
+			require.Nil(t, got)
+			require.Len(t, client.calls, 2)
+		})
+	}
+	client.err = errors.New("provider error")
+	got, err = NewRetriever(client, "kb").Retrieve(t.Context(), "query")
+	require.ErrorIs(t, err, client.err)
+	require.Nil(t, got)
 }

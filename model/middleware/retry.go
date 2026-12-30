@@ -80,7 +80,8 @@ func (m *RetryMiddleware) Wrap(next model.Executor) model.Executor {
 					return
 				}
 				var validation *SchemaValidationError
-				if a.visible || errors.As(a.err, &validation) || errors.Is(a.err, context.Canceled) || errors.Is(a.err, context.DeadlineExceeded) {
+				var incomplete *model.IncompleteResponseError
+				if errors.As(a.err, &incomplete) || a.visible || errors.As(a.err, &validation) || errors.Is(a.err, context.Canceled) || errors.Is(a.err, context.DeadlineExceeded) {
 					yield(nil, a.err)
 					return
 				}

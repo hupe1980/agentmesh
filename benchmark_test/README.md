@@ -11,3 +11,5 @@ Graph benchmarks separate construction from repeated execution. The queue
 benchmark returns ten reviews from 1,000 or 100,000 runs in an in-memory SQLite
 database. Setup is outside the timed loop. These measurements exclude provider
 and network latency. Compare runs on the same host and Go toolchain.
+
+[Compare Vecgo search methods](hybrid/README.md) on the same eligible rows, including queries with misleading product codes.

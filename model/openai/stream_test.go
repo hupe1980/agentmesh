@@ -81,3 +81,30 @@ func TestStreamTermination(t *testing.T) {
 		})
 	}
 }
+
+func TestRejectedEndings(t *testing.T) {
+	good := openai.ChatCompletionChunk{Choices: []openai.ChatCompletionChunkChoice{{Delta: openai.ChatCompletionChunkChoiceDelta{Content: "ok"}, FinishReason: "stop"}}}
+	refusal := openai.ChatCompletionChunk{Choices: []openai.ChatCompletionChunkChoice{{Delta: openai.ChatCompletionChunkChoiceDelta{Refusal: "private"}, FinishReason: "stop"}}}
+	gap := openai.ChatCompletionChunk{Choices: []openai.ChatCompletionChunkChoice{{Delta: openai.ChatCompletionChunkChoiceDelta{ToolCalls: []openai.ChatCompletionChunkChoiceDeltaToolCall{{Index: 1, ID: "two", Type: "function", Function: openai.ChatCompletionChunkChoiceDeltaToolCallFunction{Name: "send", Arguments: "{}"}}}}, FinishReason: "tool_calls"}}}
+	missingType := openai.ChatCompletionChunk{Choices: []openai.ChatCompletionChunkChoice{{Delta: openai.ChatCompletionChunkChoiceDelta{ToolCalls: []openai.ChatCompletionChunkChoiceDeltaToolCall{{ID: "one", Function: openai.ChatCompletionChunkChoiceDeltaToolCallFunction{Name: "send", Arguments: "{}"}}}}, FinishReason: "tool_calls"}}}
+	for _, frames := range [][]openai.ChatCompletionChunk{{good, good}, {refusal}, {gap}, {missingType}, {good, {}}} {
+		stream := &scriptedStream{chunks: frames}
+		var final bool
+		var failure error
+		new(Model).streamGenerate(stream, func(r *model.Response, err error) bool {
+			if r != nil && !r.Partial {
+				final = true
+			}
+			failure = err
+			return true
+		})
+		if len(frames) == 2 && len(frames[1].Choices) == 0 {
+			require.True(t, final)
+			require.NoError(t, failure)
+			continue
+		}
+		require.False(t, final)
+		require.ErrorIs(t, failure, model.ErrNoResponse)
+		require.NotContains(t, failure.Error(), "private")
+	}
+}

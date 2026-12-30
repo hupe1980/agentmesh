@@ -72,4 +72,10 @@ const (
 	EventInterrupt Type = "interrupt"
 	// EventResume marks accepted recovery. Deliberate new turns emit EventGraphStart.
 	EventResume Type = "resume"
+
+	// Review outcomes carry only phase and count. A consumer must consult
+	// the authorized checkpoint for attribution or recovery details.
+	EventReviewDenied           Type = "review.denied"
+	EventReconciliationRequired Type = "reconciliation.required"
+	EventReviewClosed           Type = "review.closed"
 )

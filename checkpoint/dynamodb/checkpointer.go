@@ -126,6 +126,9 @@ func (c *Checkpointer) Save(ctx context.Context, cp *checkpoint.Checkpoint) erro
 	if err != nil {
 		return fmt.Errorf("encode checkpoint: %w", err)
 	}
+	if err := checkItemSize(cp.RunID, data); err != nil {
+		return err
+	}
 	item := checkpointItem{RunID: cp.RunID, Superstep: cp.Superstep, Payload: data, Pending: cp.HasPendingApprovals()}
 	av, err := attributevalue.MarshalMap(item)
 	if err != nil {
@@ -370,3 +373,27 @@ func (c *Checkpointer) query(ctx context.Context, in *dynamodb.QueryInput) ([]ma
 }
 
 const runParam = ":run_id"
+
+// CheckSize bounds the complete item without contacting DynamoDB.
+func (c *Checkpointer) CheckSize(ctx context.Context, cp *checkpoint.Checkpoint) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := cp.ValidateIdentity(); err != nil {
+		return err
+	}
+	data, err := json.Marshal(cp)
+	if err != nil {
+		return checkpoint.ErrSizeUnknown
+	}
+	return checkItemSize(cp.RunID, data)
+}
+func checkItemSize(id string, payload []byte) error {
+	// Attribute names, UTF-8 partition key, up to 19 decimal digits plus
+	// numeric overhead, one Boolean byte and the unencoded binary payload.
+	const budget = 400*1024 - len("run_idsupersteppayloadpending") - 11 - 1
+	if len(payload) > budget-len(id) {
+		return checkpoint.ErrTooLarge
+	}
+	return nil
+}

@@ -44,10 +44,19 @@ then yields that reply once. It ignores transient progress. A missing reply,
 a chunk or an unresolved tool call cannot complete a conversation. Keep system
 instructions in the wrapped agent's configuration.
 
-Recall, execution and storage errors reach the caller. On a storage failure,
-a tool
-may already have run and a backend may have accepted the write. Inspect
-the stored turn and reconcile external effects before retrying.
+## Recover an unconfirmed turn
+
+When storage fails after the answer, use `errors.As(err, &failure)` with
+`var failure *agent.ConversationStoreError`. Each `failure.Turn()` returns
+a fresh copy of the attempted input and answer. Keep it private. The
+unwrapped cause may include backend details. The error lives in this process.
+
+Keep a session and turn ID in your application. After the writer settles,
+compare the complete turn against an authoritative record under the session
+lock. A match needs no write. Append only on proven absence. Stop on partial,
+conflicting or unknown records. Recent history and similarity search cannot
+prove absence. Rerunning the agent can repeat a tool effect.
+[Repair a missing append](https://github.com/hupe1980/agentmesh/tree/v0.3.0/examples/recover_turn).
 
 ## Choose a history window
 
@@ -77,6 +86,48 @@ when supported. Set either count to zero to disable that selection.
 Requesting semantic history from a memory without `HistoryReader` fails at
 construction. Direct vector `Recall` with a query returns matches by similarity.
 
+A recent read on the built-in in-memory vector store checks every session
+marker and timestamp, even outside the requested window. For an unfiltered
+window it keeps at most `K` candidates and copies only the winners. Filters
+on type, metadata or time still use a complete scan before truncation. Tied
+timestamps use descending record IDs for newest-first recall and ascending
+IDs for chronological history.
+
+## Reopen a Vecgo session
+
+Use a dedicated [local Vecgo directory](@/docs/vectorstore.md#reopen-a-local-vecgo-index)
+for messages. Open one handle at a time with the original dimension and
+embedding model. Supply the session ID authorized by your application.
+
+```go
+store, err := vecgo.Open(ctx, dir, embedder.Dimensions())
+if err != nil {
+    return err
+}
+defer store.Close()
+history := memory.NewVectorMemory(embedder, memory.WithStore(store))
+messages, err := history.History(ctx, sessionID, 5, memory.RecallFilter{
+    Query: question, K: 3, MinScore: 0.5,
+})
+if err != nil {
+    return err
+}
+```
+
+The caller owns a supplied store. Recent reads enumerate the current records
+of that namespace and compare the IDs and revisions with the open index.
+A missing or repeated row stops both reads and clears with `vecgo.ErrInvalidIndex`.
+Keep other data in separate namespaces. After a restart,
+look up a known session ID directly. `Sessions` lists only IDs written through
+this memory instance.
+
+`history.Clear(ctx, sessionID)` removes one session logically. A failed
+publication may remove part of a session. On `vecgo.ErrRecoveryRequired`,
+close and reopen the store, inspect its contents and retry the clear if
+appropriate. Old versions and backups can retain deleted messages.
+Run `go test ./integration_test -run '^TestVecgoHistory$'` offline to check
+two sessions with overlapping IDs across a clear and two reopens.
+
 ## Check storage support
 
 Vector memory uses an in-process index by default. A custom vector store
@@ -84,8 +135,7 @@ must preserve document IDs and string metadata and support scoped search.
 Recent recall requires `ScanNamespace` and clearing requires `ClearNamespace`.
 Unsupported operations return `memory.ErrUnsupportedNamespace`. To use
 a search-only backend, disable recent recall. Semantic lookup needs metadata
-filters, so the Weaviate adapter cannot back this memory. `Sessions` lists IDs observed
-by the current memory instance.
+filters, so the Weaviate adapter cannot back this memory.
 
 The session marker in each vector record is checked before decoding messages.
 A missing or mismatched marker returns `memory.ErrSessionMismatch`. Protect the

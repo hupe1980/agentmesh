@@ -19,9 +19,6 @@ var (
 	// ErrCommandQueueFull is returned when the command queue is full.
 	ErrCommandQueueFull = errors.New("viz: command queue is full")
 
-	// ErrExecutionTimeout is returned when execution times out.
-	ErrExecutionTimeout = errors.New("viz: execution timeout")
-
 	// ErrFirstCheckpoint is returned when already at first checkpoint.
 	ErrFirstCheckpoint = errors.New("viz: already at first checkpoint")
 

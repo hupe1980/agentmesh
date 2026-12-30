@@ -44,6 +44,8 @@ func TestRetriever_Retrieve(t *testing.T) {
 				output: &kendra.RetrieveOutput{
 					ResultItems: []types.RetrieveResultItem{
 						{
+							DocumentId:    aws.String("document-1"),
+							Id:            aws.String("passage-1"),
 							DocumentTitle: aws.String("Title 1"),
 							Content:       aws.String("Content 1"),
 							DocumentURI:   aws.String("URI 1"),
@@ -59,6 +61,7 @@ func TestRetriever_Retrieve(t *testing.T) {
 			query: " query ",
 			expectedDocs: []retrieval.Document{
 				{
+					ID:          "document-1",
 					PageContent: "Content 1",
 					Metadata: map[string]any{
 						"source": "URI 1",

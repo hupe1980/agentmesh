@@ -73,7 +73,7 @@ func TestEmbedderWithMock(t *testing.T) {
 		embedder := &Embedder{
 			client: mockClient,
 			model:  "text-embedding-3-small",
-			dims:   0,
+			dims:   5,
 		}
 
 		embedding, err := embedder.Embed(ctx, "Hello, world!")
@@ -149,9 +149,9 @@ func TestEmbedderWithMock(t *testing.T) {
 
 				return &gopenai.CreateEmbeddingResponse{
 					Data: []gopenai.Embedding{
-						{Embedding: []float64{0.1, 0.2, 0.3}},
-						{Embedding: []float64{0.4, 0.5, 0.6}},
-						{Embedding: []float64{0.7, 0.8, 0.9}},
+						{Index: 1, Embedding: []float64{0.4, 0.5, 0.6}},
+						{Index: 2, Embedding: []float64{0.7, 0.8, 0.9}},
+						{Index: 0, Embedding: []float64{0.1, 0.2, 0.3}},
 					},
 				}, nil
 			},
@@ -160,7 +160,7 @@ func TestEmbedderWithMock(t *testing.T) {
 		embedder := &Embedder{
 			client: mockClient,
 			model:  "text-embedding-3-small",
-			dims:   0,
+			dims:   3,
 		}
 
 		embeddings, err := embedder.EmbedBatch(ctx, []string{"Hello", "World", "Test"})
@@ -171,33 +171,14 @@ func TestEmbedderWithMock(t *testing.T) {
 		assert.Equal(t, []float32{0.7, 0.8, 0.9}, embeddings[2])
 	})
 
-	t.Run("EmbedBatch filters empty strings", func(t *testing.T) {
-		mockClient := &MockEmbeddingClient{
-			CreateEmbeddingFunc: func(ctx context.Context, params gopenai.EmbeddingNewParams) (*gopenai.CreateEmbeddingResponse, error) {
-				// Should only receive non-empty strings
-				assert.Len(t, params.Input.OfArrayOfStrings, 2)
-				assert.Equal(t, []string{"Hello", "World"}, params.Input.OfArrayOfStrings)
-
-				return &gopenai.CreateEmbeddingResponse{
-					Data: []gopenai.Embedding{
-						{Embedding: []float64{0.1, 0.2, 0.3}},
-						{Embedding: []float64{0.4, 0.5, 0.6}},
-					},
-				}, nil
-			},
-		}
-
-		embedder := &Embedder{
-			client: mockClient,
-			model:  "text-embedding-3-small",
-			dims:   0,
-		}
-
-		embeddings, err := embedder.EmbedBatch(ctx, []string{"Hello", "", "World"})
-		require.NoError(t, err)
-		assert.Len(t, embeddings, 2) // Only non-empty strings
+	t.Run("EmbedBatch rejects holes before sending", func(t *testing.T) {
+		e := &Embedder{client: &MockEmbeddingClient{CreateEmbeddingFunc: func(context.Context, gopenai.EmbeddingNewParams) (*gopenai.CreateEmbeddingResponse, error) {
+			t.Fatal("request sent")
+			return nil, nil
+		}}}
+		_, err := e.EmbedBatch(t.Context(), []string{"Hello", "", "World"})
+		require.Error(t, err)
 	})
-
 	t.Run("EmbedBatch empty slice fails", func(t *testing.T) {
 		embedder := &Embedder{
 			client: &MockEmbeddingClient{},
@@ -219,7 +200,7 @@ func TestEmbedderWithMock(t *testing.T) {
 
 		_, err := embedder.EmbedBatch(ctx, []string{"", ""})
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "all texts are empty")
+		assert.Contains(t, err.Error(), "empty text")
 	})
 
 	t.Run("EmbedBatch wrong count error", func(t *testing.T) {
@@ -280,4 +261,15 @@ func TestEmbedderWithMock(t *testing.T) {
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to create batch embeddings")
 	})
+}
+
+func TestEmbeddingIndexes(t *testing.T) {
+	for _, idx := range []int64{-1, 0, 2} {
+		m := &MockEmbeddingClient{CreateEmbeddingFunc: func(context.Context, gopenai.EmbeddingNewParams) (*gopenai.CreateEmbeddingResponse, error) {
+			return &gopenai.CreateEmbeddingResponse{Data: []gopenai.Embedding{{Index: idx, Embedding: []float64{1}}, {Index: 0, Embedding: []float64{2}}}}, nil
+		}}
+		e := &Embedder{client: m, dims: 1}
+		_, err := e.EmbedBatch(t.Context(), []string{"a", "b"})
+		require.Error(t, err)
+	}
 }

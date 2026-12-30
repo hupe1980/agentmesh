@@ -437,3 +437,32 @@ func TestSQLiteReplacesCurrentStep(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, queue)
 }
+
+func TestPendingIndexMembership(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite3", ":memory:")
+	require.NoError(t, err)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	c, err := sqlcp.NewSQLiteCheckpointer(ctx, db)
+	require.NoError(t, err)
+	enc, err := checkpoint.NewAES256GCMEncryptor(make([]byte, 32))
+	require.NoError(t, err)
+	s, err := checkpoint.NewEncryptedCheckpointer(c, enc)
+	require.NoError(t, err)
+	for _, id := range []string{"z", "a", "b", "c", "d"} {
+		require.NoError(t, s.Save(ctx, &checkpoint.Checkpoint{RunID: id, Superstep: 1, Committed: true, PausedNodes: []string{"review"}}))
+	}
+	require.NoError(t, s.Save(ctx, &checkpoint.Checkpoint{RunID: "b", Superstep: 2, Committed: true, Finished: true}))
+	require.NoError(t, s.Save(ctx, &checkpoint.Checkpoint{RunID: "c", Superstep: 1, Committed: true, Finished: true}))
+	require.NoError(t, s.Delete(ctx, "d"))
+	before, err := s.ListPendingApprovals(ctx)
+	require.NoError(t, err)
+	require.NoError(t, c.EnsurePendingIndex(ctx))
+	after, err := s.ListPendingApprovals(ctx)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.Len(t, after, 2)
+	require.Equal(t, "a", after[0].RunID)
+	require.Equal(t, "z", after[1].RunID)
+}

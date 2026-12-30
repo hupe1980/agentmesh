@@ -20,9 +20,13 @@ Use representative queries and labeled matches to evaluate retrieval quality.
 
 ## Choose a model
 
-The [RAG example](https://github.com/hupe1980/agentmesh/blob/v0.2.0/examples/basic_rag/main.go) uses the OpenAI
+The [RAG example](https://github.com/hupe1980/agentmesh/blob/v0.3.0/examples/basic_rag/main.go) uses the OpenAI
 embedder for document and query text. Provider calls can incur cost and send
 data outside the host. Filter sensitive fields before embedding.
+
+## Match vectors to inputs
+
+`EmbedBatch` returns one vector for each input in order. With OpenAI, remove blank inputs before batching and retain the original positions. The adapter rejects empty strings and checks response indices. If you need stable IDs when using `EmbeddingStore.AddDocuments`, assign them before calling it.
 
 ## Change an index
 

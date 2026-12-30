@@ -41,12 +41,29 @@ func ValidatePosition(id string, step int64) error {
 	return nil
 }
 
-// ValidateIdentity checks a snapshot's storage key.
+// ValidateIdentity checks the storage key and any consumed review.
 func (cp *Checkpoint) ValidateIdentity() error {
 	if cp == nil {
 		return ErrNilCheckpoint
 	}
-	return ValidatePosition(cp.RunID, cp.Superstep)
+	if err := ValidatePosition(cp.RunID, cp.Superstep); err != nil {
+		return err
+	}
+	if err := cp.validateWait(); err != nil {
+		return err
+	}
+	return cp.validateStop()
+}
+
+func (cp *Checkpoint) validateWait() error {
+	if cp.WaitUntil.IsZero() {
+		return nil
+	}
+	_, offset := cp.WaitUntil.Zone()
+	if cp.WaitUntil.Year() < 1 || cp.WaitUntil.Year() > 9999 || offset != 0 || cp.HasPendingApprovals() || cp.Stop != nil || cp.Finished || cp.PauseAfter || cp.PauseID != "" || len(cp.AnsweredNodes) > 0 || len(cp.NextNodes) == 0 || !cp.Committed && len(cp.CompletedNodes) != 1 {
+		return errors.New("checkpoint: invalid scheduled frontier")
+	}
+	return nil
 }
 
 func requestedAt(cp *Checkpoint) time.Time {

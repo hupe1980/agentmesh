@@ -3,9 +3,9 @@
 <main class="wrap home" id="main">
   <section class="intro">
     <div class="pitch">
-      <p class="eyebrow"><span></span>Agent orchestration for Go</p>
-      <h1>Build agents.<br><em>Keep control.</em></h1>
-      <p class="intro-text">AgentMesh is a Go library for AI agents and durable workflows. Run typed tools in parallel, pause for human approval and resume after a restart.</p>
+      <p class="eyebrow"><span></span>Go library · Apache 2.0</p>
+      <h1>Build agents.<br><em>Review actions.</em></h1>
+      <p class="intro-text">AgentMesh is a Go library for AI agents and durable workflows. Run typed tools in parallel, pause for human approval and resume from a checkpoint after a restart.</p>
       <div class="actions"><a class="btn primary" href="{{ start }}">Get started <span>→</span></a><a class="btn" href="{{ docs_url }}">Explore docs</a></div>
     </div>
     <div class="demo" data-state="review">
@@ -50,7 +50,7 @@
         <div role="status"><small class="mono">Step 03 / 04</small><strong>Awaiting approval</strong></div>
         <button class="btn" data-action="reject">Reject</button>
         <button class="btn accent" data-action="approve">Approve <span>→</span></button>
-        <button class="btn" data-action="reset" hidden>↻ Run again</button>
+        <button class="btn" data-action="reset" hidden>↻ New job</button>
       </div>
     </div>
   </section>
@@ -70,22 +70,26 @@ Ship 42 items.</code></pre>
   </section>
   <section class="recipes">
     <h2>How does AgentMesh work?</h2>
-    <p class="recipe-lede">A graph connects Go functions. Each step reads a shared snapshot, applies successful updates in node order and schedules the next functions.</p>
+    <p class="recipe-lede">A graph connects Go functions. Nodes read the same snapshot. When every node in a step succeeds, the graph applies their updates in node-name order.</p>
     <div class="cards">
-    {% for slug in ["tools","architecture","checkpointing"] %}
+    {% for slug in ["field-review","tools","checkpointing"] %}
       {% set guide = get_page(path="docs/" ~ slug ~ ".md") %}
       <a href="{{ guide.permalink }}"><span class="mono">0{{ loop.index }} / {{ guide.extra.group }}</span><h3>{{ guide.title }} ↗</h3><p>{{ guide.description }}</p></a>
     {% endfor %}
     </div>
   </section>
   <section class="answers">
-    <h2>Common questions</h2>
+    <h2>Questions about AgentMesh</h2>
     <div>
       <details open><summary>Do I need a model provider?</summary><p>No. You can run plain Go nodes or a scripted model locally. For live inference, use a <a href="{{ get_url(path='@/docs/models.md') }}">model adapter</a> and configure the provider in your application.</p></details>
-      <details><summary>Can I review a tool call before it runs?</summary><p>Yes. Pause the agent, display the saved tool names and arguments, and return a decision for that batch. The host checks permissions again before execution. <a href="{{ get_url(path='@/docs/checkpointing.md') }}#review-agent-tools">Review a tool batch</a>.</p></details>
+      <details><summary>Can I review a tool call before it runs?</summary><p>Yes. Pause the agent, display the saved tool names and arguments, and return a decision for that batch. Recheck permissions in the host before execution. <a href="{{ get_url(path='@/docs/checkpointing.md') }}#review-agent-tools">Review a tool batch</a>.</p></details>
       <details><summary>Can I use a local vector store for RAG?</summary><p>Yes. Use the in-memory store for tests or open an embedded Vecgo index for persistent search. A retriever passes matching documents to the agent. <a href="{{ get_url(path='@/docs/vectorstore.md') }}#reopen-a-local-vecgo-index">Try local retrieval</a>.</p></details>
+      <details><summary>Can I compare two policies without an API key?</summary><p>Yes. <a href="{{ get_url(path='returns.html') }}">Try a return by mail or in store</a>. A scripted selector highlights the clauses and Go rules calculate which items change.</p></details>
+
+      <details><summary>How can I highlight a source in a RAG answer?</summary><p><code>agent.FindQuotes</code> returns exact excerpts and their byte ranges. Check that the passage supports the claim before displaying it. <a href="{{ get_url(path='@/docs/agents.md') }}#highlight-source-text">Find a quote</a>.</p></details>
+      <details><summary>Can I schedule work without keeping a Go process running?</summary><p>Yes. <code>graph.Cmd().WaitUntil</code> saves the deadline with the job. Your scheduler calls <code>Resume</code> when it is due. <a href="{{ get_url(path='@/docs/checkpointing.md') }}#schedule-a-follow-up">Schedule a follow-up</a>.</p></details>
       <details><summary>What happens when two branches finish together?</summary><p>Each node reads the previous step. The graph commits successful writes in node-name order, then activates each destination once for the next step. <a href="{{ get_url(path='@/docs/fundamentals.md') }}">Follow a parallel step</a>.</p></details>
-      <details><summary>Can a workflow continue after a restart?</summary><p>Yes. Save each run under a unique ID. Reopen the store with a compatible workflow name and revision, then resume with the remaining steps for that turn. Protect external effects with idempotency keys. <a href="{{ get_url(path='@/docs/checkpointing.md') }}">Read the recovery guide</a>.</p></details>
+      <details><summary>Can a workflow continue after a restart?</summary><p>Yes. Reopen the checkpoint store with a compatible workflow and use <code>Graph.Inspect</code> to check the saved phase. A paused job can resume with its remaining steps. If a tool response was lost, check the receiver’s receipt before acting. <a href="{{ get_url(path='@/docs/checkpointing.md') }}">Read the recovery guide</a>.</p></details>
     </div>
   </section>
 </main>

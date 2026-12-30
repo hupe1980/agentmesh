@@ -6,7 +6,7 @@ import tomllib
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / "site"
@@ -58,6 +58,7 @@ class Page(HTMLParser):
 
 
 def check_link(page, url):
+    url = urljoin(base + page.relative_to(PUBLIC).as_posix(), url)
     clean = unquote(urlsplit(url).path)
     if url.startswith(base):
         target = PUBLIC / clean.removeprefix(urlsplit(base).path)
@@ -71,7 +72,8 @@ def check_link(page, url):
 
 
 check(f"go {minimum_go}\n" in (ROOT / "go.mod").read_text(), "go.mod", "Go version mismatch")
-check(f"## {version} —" in (ROOT / "CHANGELOG.md").read_text(), "CHANGELOG.md", "release missing")
+releases = re.findall(r"^## (v[0-9.]+) —", (ROOT / "CHANGELOG.md").read_text(), re.M)
+check(releases and releases[0] == version, "CHANGELOG.md", "site must use the latest release")
 command = f"go run github.com/hupe1980/agentmesh/examples/quickstart@{version}"
 for path in [ROOT / "README.md", ROOT / "doc.go", *sorted((SITE / "content/docs").glob("*.md"))]:
     text = path.read_text()
@@ -90,6 +92,7 @@ for file in sorted(PUBLIC.rglob("index.html")):
     page.feed(html)
     if file.parent.relative_to(PUBLIC).as_posix() in (".", "docs", "docs/getting-started"):
         check(command in "".join(page.text), file, "quickstart version mismatch")
+    check("development checkout" not in "".join(page.text).lower(), file, "stale development instructions")
     data = page.fields
     expected = base + file.relative_to(PUBLIC).as_posix().removesuffix("index.html")
     urls.add(expected)
@@ -103,6 +106,7 @@ for file in sorted(PUBLIC.rglob("index.html")):
     check(ld.get("url") == expected and ld.get("description") == data["description"], file, "JSON-LD mismatch")
     if expected == base:
         check(ld.get("@type") == "SoftwareSourceCode" and ld.get("version") == version
+              and ld.get("subjectOf", {}).get("url") == base + "docs/"
               and ld.get("codeRepository") == repo.rstrip("/") and minimum_go in ld.get("runtimePlatform", ""),
               file, "software metadata mismatch")
     elif expected == base + "docs/":
@@ -111,6 +115,7 @@ for file in sorted(PUBLIC.rglob("index.html")):
         article = ld.get("mainEntityOfPage", {})
         trail = article.get("breadcrumb", {}).get("itemListElement", [])
         check(ld.get("@type") == "TechArticle" and article.get("url") == expected
+              and ld.get("about", {}).get("version") == version
               and [item.get("position") for item in trail] == [1, 2, 3]
               and [item.get("item") for item in trail[:2]] == [base, base + "docs/"]
               and trail[-1].get("name") == ld.get("headline"), file, "incorrect guide breadcrumb")

@@ -1,16 +1,14 @@
-# Review an order label before printing
+# Review an order label
 
-Run `go run ./examples/reviewed_tools` from the repository root. The scripted
-model proposes one call. The host displays the saved batch, simulates approval
-and rechecks permission before the tool prints the order number.
+Run from the repository root. Each command starts a separate offline job with a scripted model, an in-memory checkpoint and a simulated printer.
 
-```text
-Review first label {"order":"7"}
-Printed 7
-```
+| Command | Result |
+| --- | --- |
+| `go run ./examples/reviewed_tools defer` | Display the request and leave it pending |
+| `go run ./examples/reviewed_tools deny` | End the job before printing |
+| `go run ./examples/reviewed_tools approve` | Recheck permission and print once |
+| `go run ./examples/reviewed_tools reconcile` | Lose the printer response, compare the saved request with the printer receipt and close the case |
 
-In a service, authenticate the reviewer and keep the pause ID they saw.
-Bind the approval to the authorized job and tool revision. Use a persistent
-checkpointer if the process can restart while waiting.
+In a service, authenticate the reviewer, authorize the job before loading it and keep one writer through iterator completion. Retain the displayed pause ID. Use durable storage for both the job and the receiving service’s business keys. A lost response is a reason to inspect the receipt.
 
 [Source](main.go) · [Review guide](../../site/content/docs/checkpointing.md#review-agent-tools)

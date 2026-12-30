@@ -282,3 +282,41 @@ func TestEncryptedCheckpointer_AlgorithmValidation(t *testing.T) {
 		assert.Contains(t, err.Error(), "configured for aes-256-gcm")
 	})
 }
+
+type sizeSink struct {
+	checkpoint.Checkpointer
+	size int
+}
+
+func (s *sizeSink) CheckSize(_ context.Context, cp *checkpoint.Checkpoint) error {
+	data, err := json.Marshal(cp)
+	s.size = len(data)
+	return err
+}
+
+type opaqueEnvelope struct{ checkpoint.Envelope }
+
+func TestReviewCapacityEnvelope(t *testing.T) {
+	ctx := t.Context()
+	s := &sizeSink{Checkpointer: checkpoint.NewInMemoryCheckpointer()}
+	cp := &checkpoint.Checkpoint{RunID: "item", Committed: true}
+	enc, err := checkpoint.NewAES256GCMEncryptor(make([]byte, 32))
+	require.NoError(t, err)
+	inner, err := checkpoint.NewEncryptedCheckpointer(s, enc)
+	require.NoError(t, err)
+	outer, err := checkpoint.NewEncryptedCheckpointer(inner, enc)
+	require.NoError(t, err)
+	require.NoError(t, outer.CheckSize(ctx, cp))
+	require.NoError(t, outer.Save(ctx, cp))
+	raw, err := s.Load(ctx, "item")
+	require.NoError(t, err)
+	data, err := json.Marshal(raw)
+	require.NoError(t, err)
+	require.Equal(t, len(data), s.size)
+	opaque, err := checkpoint.NewEnvelopeCheckpointer(s, opaqueEnvelope{})
+	require.NoError(t, err)
+	require.ErrorIs(t, opaque.CheckSize(ctx, cp), checkpoint.ErrSizeUnknown)
+	unbounded, err := checkpoint.NewEnvelopeCheckpointer(checkpoint.NewInMemoryCheckpointer(), opaqueEnvelope{})
+	require.NoError(t, err)
+	require.NoError(t, unbounded.CheckSize(ctx, cp))
+}

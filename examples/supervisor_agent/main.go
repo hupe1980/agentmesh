@@ -1,229 +1,68 @@
-// Package main demonstrates supervisor-based agent coordination using the Supervisor template.
-// This simplified example shows:
-//   - Using agent.NewSupervisor() for easy multi-agent setup
-//   - Creating specialized worker agents with system prompts
-//   - Automatic routing to appropriate specialists
-//
-// Run: OPENAI_API_KEY=sk-... go run main.go
-
+// Package main delegates a question to a specialist using OpenAI.
+// Set OPENAI_API_KEY before running this billable example.
 package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/hupe1980/agentmesh/agent"
 	"github.com/hupe1980/agentmesh/graph"
 	"github.com/hupe1980/agentmesh/message"
+	"github.com/hupe1980/agentmesh/model"
 	"github.com/hupe1980/agentmesh/model/openai"
 )
 
 func main() {
-	// Validate API key
-	apiKey := strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
-	if apiKey == "" {
-		log.Fatal("OPENAI_API_KEY environment variable is required")
+	if strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) == "" {
+		log.Fatal("OPENAI_API_KEY is required")
 	}
-
-	ctx := context.Background()
-
-	// Test queries
-	queries := []string{
-		"What is the derivative of x^2 + 3x + 5?",
-		"Who was the first president of the United States and when did he serve?",
-		"Write a Python function to calculate fibonacci numbers",
-		"Integrate x^3 + 2x from 0 to 5",
+	question := strings.TrimSpace(strings.Join(os.Args[1:], " "))
+	if question == "" {
+		question = "What is the derivative of x² + 3x + 5?"
 	}
-
-	// Execute queries
-	for i, query := range queries {
-		fmt.Println()
-		fmt.Println(strings.Repeat("=", 80))
-		fmt.Printf("Query %d: %s\n", i+1, query)
-		fmt.Println(strings.Repeat("=", 80))
-		fmt.Println()
-
-		// Create fresh supervisor for each query to avoid state accumulation
-		supervisor, err := createSupervisor()
+	supervisor, err := createSupervisor(openai.NewModel())
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	input := []message.Message{message.NewHumanMessageFromText(question)}
+	for msg, err := range supervisor.Run(ctx, input, graph.WithCommittedOnly()) {
 		if err != nil {
-			log.Printf("Error creating supervisor: %v", err)
-			continue
+			log.Fatal(err)
 		}
+		if ai, ok := msg.(*message.AIMessage); ok {
+			for _, call := range ai.ToolCalls {
+				fmt.Printf("Requested %s\n", call.Name)
+			}
+			if len(ai.ToolCalls) == 0 {
+				fmt.Println(ai.String())
+			}
+		}
+	}
+}
 
-		// Execute and collect execution results
-		results, err := graph.Collect(supervisor.Run(ctx, []message.Message{
-			message.NewHumanMessageFromText(query),
-		}))
+func createSupervisor(mdl model.Model) (*graph.Graph, error) {
+	opts := []agent.SupervisorOption{
+		agent.WithInstructions("Delegate the question to one specialist, then relay their answer."),
+		agent.WithToolBatchLimits(1, 8<<10),
+		agent.WithMaxIterations(3), // One model request, one handoff, one final answer.
+	}
+	for _, specialist := range []struct{ name, description string }{
+		{"math", "Solve math problems and explain the result briefly."},
+		{"history", "Explain historical events and indicate uncertainty about disputed facts."},
+		{"code", "Answer programming questions with concise examples."},
+	} {
+		worker, err := agent.NewReAct(mdl, agent.WithInstructions(specialist.description), agent.WithMaxIterations(1))
 		if err != nil {
-			log.Printf("Error executing query: %v", err)
-			continue
+			return nil, err
 		}
-
-		// Results are now messages directly
-		messages := make([]message.Message, 0, len(results))
-		for _, result := range results {
-			if result != nil {
-				messages = append(messages, result)
-			}
-		}
-
-		// Display conversation transcript
-		displayTranscript(query, messages)
+		opts = append(opts, agent.WithWorker(specialist.name, specialist.description, worker))
 	}
-}
-
-// createSupervisor creates a supervisor agent with specialized workers
-func createSupervisor() (*graph.Graph, error) {
-	model := openai.NewModel()
-
-	// Create specialized worker agents
-	mathAgent, err := createMathAgent()
-	if err != nil {
-		return nil, fmt.Errorf("failed creating math agent: %w", err)
-	}
-
-	historyAgent, err := createHistoryAgent()
-	if err != nil {
-		return nil, fmt.Errorf("failed creating history agent: %w", err)
-	}
-
-	codeAgent, err := createCodeAgent()
-	if err != nil {
-		return nil, fmt.Errorf("failed creating code agent: %w", err)
-	}
-
-	// Create supervisor using the template with functional options
-	return agent.NewSupervisor(
-		model,
-		agent.WithWorker("math", "Expert in mathematics: algebra, calculus (derivatives, integrals), and general calculations.", mathAgent),
-		agent.WithWorker("history", "Expert in historical facts, events, timelines, and context.", historyAgent),
-		agent.WithWorker("code", "Expert in programming and software development.", codeAgent),
-		agent.WithInstructions(`You are a supervisor that routes questions to specialist agents.
-Analyze the user's question and delegate to the appropriate specialist.
-Use handoff_to_math for mathematical problems.
-Use handoff_to_history for historical questions.
-Use handoff_to_code for programming tasks.
-Always provide the full task context when delegating.`),
-		agent.WithMaxIterations(10),
-	)
-}
-
-// createMathAgent creates a specialized agent for mathematical problem solving
-func createMathAgent() (*graph.Graph, error) {
-	model := openai.NewModel()
-
-	return agent.NewReAct(
-		model,
-		agent.WithInstructions(`You are a math expert.
-- Solve with clear, concise steps and provide a boxed final answer.
-- For calculus, apply the power rule/product rule/chain rule as appropriate.
-- Keep the explanation short (3-6 lines) unless complexity requires more.
-- Always show your work.`),
-		agent.WithMaxIterations(5),
-	)
-}
-
-// createHistoryAgent creates a specialized agent for historical questions
-func createHistoryAgent() (*graph.Graph, error) {
-	model := openai.NewModel()
-
-	return agent.NewReAct(
-		model,
-		agent.WithInstructions(`You are a history expert.
-- Provide concise, factual answers with dates and key names when available.
-- Avoid speculation; indicate uncertainty if sources conflict.
-- Include relevant historical context when helpful.
-- Cite time periods clearly (e.g., "1789-1797").`),
-		agent.WithMaxIterations(5),
-	)
-}
-
-// createCodeAgent creates a specialized agent for programming tasks
-func createCodeAgent() (*graph.Graph, error) {
-	model := openai.NewModel()
-
-	return agent.NewReAct(
-		model,
-		agent.WithInstructions(`You are a programming expert.
-- Write clean, well-documented code with explanations.
-- Include docstrings and comments where appropriate.
-- Follow language best practices and conventions.
-- Provide usage examples when relevant.
-- Keep code concise but readable.`),
-		agent.WithMaxIterations(5),
-	)
-}
-
-// displayTranscript shows the conversation flow including tool calls
-func displayTranscript(query string, messages []message.Message) {
-	// Print the user query at the top only
-	fmt.Printf("👤 User:\n   %s\n", query)
-
-	for i, msg := range messages {
-		switch m := msg.(type) {
-		case *message.AIMessage:
-			// Check if this is supervisor routing or final response
-			if message.HasToolCalls(msg) {
-				fmt.Printf("\n🎯 Supervisor Routing:\n")
-				for _, call := range m.ToolCalls {
-					fmt.Printf("   → Delegating to: %s\n", call.Name)
-					// Parse Arguments string to get task field
-					if call.Arguments != "" {
-						var args map[string]any
-						if err := json.Unmarshal([]byte(call.Arguments), &args); err == nil {
-							if task, ok := args["task"].(string); ok {
-								fmt.Printf("   → Task: %s\n", task)
-							}
-						}
-					}
-				}
-			} else {
-				// Final response
-				fmt.Printf("\n🤖 Response:\n")
-				for _, part := range m.Parts() {
-					if text, ok := part.(message.TextPart); ok {
-						// Format the response nicely
-						lines := strings.SplitSeq(text.Text, "\n")
-						for line := range lines {
-							if line != "" {
-								fmt.Printf("   %s\n", line)
-							}
-						}
-					}
-				}
-			}
-
-		case *message.ToolMessage:
-			// Show specialist response
-			fmt.Printf("\n✨ Specialist Result:\n")
-			for _, part := range m.Parts() {
-				if text, ok := part.(message.TextPart); ok {
-					// Indent specialist response
-					lines := strings.SplitSeq(text.Text, "\n")
-					for line := range lines {
-						if line != "" {
-							fmt.Printf("   %s\n", line)
-						}
-					}
-				}
-			}
-
-		case *message.SystemMessage:
-			// Skip system messages in output
-			continue
-		case *message.HumanMessage:
-			// Skip repeated user messages in the transcript
-			continue
-		}
-
-		// Add spacing between messages
-		if i < len(messages)-1 {
-			fmt.Println()
-		}
-	}
-	fmt.Println()
+	return agent.NewSupervisor(mdl, opts...)
 }

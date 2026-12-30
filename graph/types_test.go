@@ -10,7 +10,6 @@ import (
 
 func TestApprovalDecisionConstants(t *testing.T) {
 	assert.Equal(t, graph.ApprovalDecision("approved"), graph.ApprovalApproved)
-	assert.Equal(t, graph.ApprovalDecision("rejected"), graph.ApprovalRejected)
 }
 
 func TestApprovalResponse(t *testing.T) {
@@ -31,16 +30,6 @@ func TestApprovalResponse(t *testing.T) {
 	assert.Equal(t, "admin", response.User)
 	assert.Equal(t, now, response.Timestamp)
 	assert.Equal(t, "high", response.Annotations["priority"])
-}
-
-func TestApprovalResponseRejected(t *testing.T) {
-	response := graph.ApprovalResponse{
-		Decision: graph.ApprovalRejected,
-		Reason:   "Not authorized",
-	}
-
-	assert.Equal(t, graph.ApprovalRejected, response.Decision)
-	assert.Equal(t, "Not authorized", response.Reason)
 }
 
 func TestExecutorNode(t *testing.T) {

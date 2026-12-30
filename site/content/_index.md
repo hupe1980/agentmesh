@@ -1,4 +1,4 @@
 +++
-title = "AgentMesh — AI agents and durable workflows for Go"
-description = "Start with a typed Go tool, run branches in parallel and review a workflow before it ships an order."
+title = "AgentMesh — AI agents and durable workflows in Go"
+description = "Build AI agents in Go with typed tools, human approval and persistent checkpoints. Run a local example without an API key or explore document retrieval."
 +++

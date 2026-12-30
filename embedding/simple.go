@@ -4,8 +4,7 @@ import (
 	"context"
 	"hash/fnv"
 	"math"
-
-	"github.com/hupe1980/agentmesh/internal/safeconv"
+	"math/rand/v2"
 )
 
 // SimpleEmbedder hashes text into deterministic vectors for tests.
@@ -26,25 +25,22 @@ func NewSimpleEmbedder(dimensions int) *SimpleEmbedder {
 
 // Embed generates a deterministic embedding based on text content.
 func (se *SimpleEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
-	embedding := make([]float32, se.dimensions)
-
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	v := make([]float32, se.dimensions)
 	if text == "" {
-		return embedding, nil
+		return v, nil
 	}
-
-	for i := 0; i < se.dimensions; i++ {
-		h := fnv.New64a()
-		// Add dimension index to create variation
-		_, _ = h.Write([]byte(text))
-		_, _ = h.Write([]byte{byte(i)})
-
-		hash := h.Sum64()
-		normalized := safeconv.Uint64ToInt64(hash % uint64(math.MaxInt64))
-		embedding[i] = float32(normalized) / float32(math.MaxInt64)
+	// Hash once. Appending a byte per dimension gave nearly collinear
+	// results and repeated the same coordinates after dimension 256.
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(text))
+	rng := rand.New(rand.NewPCG(h.Sum64(), 1))
+	for i := range v {
+		v[i] = rng.Float32()
 	}
-
-	// Normalize the vector
-	return normalizeSimple(embedding), nil
+	return normalizeSimple(v), nil
 }
 
 // EmbedBatch generates embeddings for multiple texts.
@@ -77,9 +73,9 @@ func normalizeSimple(vec []float32) []float32 {
 	}
 
 	norm := float32(math.Sqrt(float64(sum)))
-	result := make([]float32, len(vec))
+
 	for i, v := range vec {
-		result[i] = v / norm
+		vec[i] = v / norm
 	}
-	return result
+	return vec
 }

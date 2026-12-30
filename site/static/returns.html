@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Which items would change? · AgentMesh</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:1.75rem clamp(1rem,4vw,3rem);max-width:57rem;font:1rem/1.5 system-ui,sans-serif;background:#f6f6f0;color:#142f2b}
+header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #b7c5bc;padding-bottom:1rem;gap:.5rem;flex-wrap:wrap}
+header b,small,strong{font-family:ui-monospace,monospace;font-size:.81rem;letter-spacing:.04em}
+header b{font-size:.98rem}small{display:block;color:#405d55}h1{font-size:clamp(2rem,6vw,3.3rem);letter-spacing:-.05em;line-height:1.04;margin:2.5rem 0 .7rem}
+p{margin:.5rem 0;max-width:68ch}h2,legend{font-size:1.15rem;font-weight:650}fieldset{margin:2rem 0 1.6rem;border:none;min-width:0;padding:0}
+legend{padding:0 0 .7rem}label{cursor:pointer;display:inline-block;padding:.65rem 1rem;margin:0 .2rem .6rem 0;border-radius:2rem;border:1px solid #60837b;font-weight:600;background:white}
+input{position:absolute;opacity:0;width:1px;height:1px}input:checked+label{background:#124c40;color:white}input:focus-visible+label,summary:focus-visible{outline:3px solid #955100;outline-offset:3px}
+article:first-child{border-top:none}.table,.question{background:white;border-radius:.9rem;overflow:hidden;border:1px solid #d6ddd4;margin-top:.7rem}
+.question{padding:1.2rem}.scenario,#mail:checked~.question,#store:checked~.question{display:none}
+#mail:checked~.mail,#store:checked~.store{display:block}
+article,.head{display:grid;grid-template-columns:1.2fr 1fr 1fr 1fr;align-items:center;gap:.5rem;padding:1rem 1.2rem;overflow-wrap:anywhere}
+article{border-top:1px solid #e1e4dc}strong{letter-spacing:0;font-size:.85rem}article span small{display:none}
+.changed{background:#fff0d6;color:#783808}.changed strong:before{content:"↗ "}
+details{margin-top:1rem}strong a{color:inherit}summary{cursor:pointer;font-weight:650;padding:.6rem 0}details p{padding:.35rem 0}details b{margin-right:.5rem;color:#275a4d}
+mark{color:#143a28;background:#b9f4d0}footer{margin-top:1.7rem;padding-top:1rem;color:#435b52;font-size:.88rem;border-top:1px solid #b7c5bc}
+@media(max-width:620px){article{grid-template-columns:1fr 1fr;padding:.9rem}.head{display:none}article span small{display:block}strong{grid-column:2;grid-row:1}article span{align-self:start}}
+</style>
+<header><b>AgentMesh</b><small>SIMULATION · R1 → R2</small></header>
+<main><h1>Which items would change?</h1>
+<p>Compare two return policies for the same order. Days are counted from delivery, including the final day. No return will be filed.</p>
+
+
+
+<fieldset>
+  <legend>How will you return the order?</legend>
+  <input type="radio" name="channel" id="mail"><label for="mail">By mail</label>
+  <input type="radio" name="channel" id="store"><label for="store">In store</label>
+  <p class="question">Choose a channel to compare the items. You can switch at any time.</p>
+  <section class="scenario mail" aria-label="By mail">
+
+<div class="table">
+  <div class="head"><small>ITEM</small><small>R1 · BEFORE</small><small>R2 · AFTER</small><small>RESULT</small></div>
+
+  <article >
+    <div><b>Blue hat</b><small>Day 10</small></div>
+    <span><small>R1 · BEFORE</small>Eligible</span>
+    <span><small>R2 · AFTER</small>Eligible</span>
+    <strong>Same</strong>
+  </article>
+
+  <article class="changed">
+    <div><b>Red hat</b><small>Day 21</small></div>
+    <span><small>R1 · BEFORE</small>Eligible</span>
+    <span><small>R2 · AFTER</small>Outside window</span>
+    <strong>Changed</strong>
+  </article>
+
+  <article >
+    <div><b>Belt</b><small>Day 21</small></div>
+    <span><small>R1 · BEFORE</small>No rule</span>
+    <span><small>R2 · AFTER</small>No rule</span>
+    <strong>Check manually</strong>
+  </article>
+
+</div>
+
+    <details open><summary>Check the mail policy</summary>
+
+  <p><b>R1</b>Hats · <mark>By mail or in store within 30 days.</mark></p>
+
+  <p><b>R2</b>Hats · <mark>By mail within 14 days.</mark> In store within 30 days.</p>
+
+</details>
+  </section>
+  <section class="scenario store" aria-label="In store">
+
+<div class="table">
+  <div class="head"><small>ITEM</small><small>R1 · BEFORE</small><small>R2 · AFTER</small><small>RESULT</small></div>
+
+  <article >
+    <div><b>Blue hat</b><small>Day 10</small></div>
+    <span><small>R1 · BEFORE</small>Eligible</span>
+    <span><small>R2 · AFTER</small>Eligible</span>
+    <strong>Same</strong>
+  </article>
+
+  <article >
+    <div><b>Red hat</b><small>Day 21</small></div>
+    <span><small>R1 · BEFORE</small>Eligible</span>
+    <span><small>R2 · AFTER</small>Eligible</span>
+    <strong>Same</strong>
+  </article>
+
+  <article >
+    <div><b>Belt</b><small>Day 21</small></div>
+    <span><small>R1 · BEFORE</small>No rule</span>
+    <span><small>R2 · AFTER</small>No rule</span>
+    <strong>Check manually</strong>
+  </article>
+
+</div>
+
+    <details open><summary>Check the store policy</summary>
+
+  <p><b>R1</b>Hats · <mark>By mail or in store within 30 days.</mark></p>
+
+  <p><b>R2</b>Hats · By mail within 14 days. <mark>In store within 30 days.</mark></p>
+
+</details>
+  </section>
+</fieldset>
+
+</main>
+<footer>Fictional policies · Scripted selections highlight the exact words. Separate Go rules calculate eligibility. Both views work offline.</footer></html>

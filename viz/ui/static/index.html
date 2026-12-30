@@ -44,11 +44,14 @@
                 <div class="sidebar-section">
                     <h3>Runs</h3>
                     <div class="runs-filter">
-                        <input type="text" id="filter-runs" placeholder="Filter runs..." class="input">
-                        <select id="status-filter" class="select">
-                            <option value="">All Status</option>
+                        <input type="text" id="filter-runs" aria-label="Filter runs" placeholder="Run or graph ID" class="input">
+                        <select id="status-filter" aria-label="Run status" class="select">
+                            <option value="">All statuses</option>
                             <option value="running">Running</option>
                             <option value="paused">Paused</option>
+                            <option value="denied">Denied</option>
+                            <option value="reconciliation_required">Reconciliation required</option>
+                            <option value="closed">Review closed</option>
                             <option value="completed">Completed</option>
                             <option value="failed">Failed</option>
                         </select>
@@ -111,7 +114,7 @@
                                         </div>
                                         <div class="detail-item">
                                             <span class="label">Status:</span>
-                                            <span class="value" id="detail-status">
+                                            <span class="value" id="detail-status" role="status" aria-atomic="true">
                                                 <span class="badge">-</span>
                                             </span>
                                         </div>
@@ -132,6 +135,7 @@
 
                                 <div class="card">
                                     <h3>Execution Controls</h3>
+                                    <p class="review-note hidden" id="review-note"></p>
                                     <div class="controls-panel">
                                         <button id="btn-pause" class="btn btn-primary" disabled>
                                             <span class="icon">⏸️</span> Pause
@@ -141,9 +145,6 @@
                                         </button>
                                         <button id="btn-stop" class="btn btn-danger" disabled>
                                             <span class="icon">⏹️</span> Stop
-                                        </button>
-                                        <button id="btn-restart" class="btn btn-secondary">
-                                            <span class="icon">🔄</span> Restart
                                         </button>
                                     </div>
                                 </div>
@@ -186,6 +187,10 @@
                                         <option value="step_end">Step End</option>
                                         <option value="state_update">State Update</option>
                                         <option value="checkpoint">Checkpoint</option>
+                                        <option value="interrupt">Interrupted</option>
+                                        <option value="review_denied">Review denied</option>
+                                        <option value="reconciliation_required">Reconciliation required</option>
+                                        <option value="review_closed">Review closed</option>
                                     </select>
                                     <label class="checkbox-label">
                                         <input type="checkbox" id="auto-scroll-events" checked>

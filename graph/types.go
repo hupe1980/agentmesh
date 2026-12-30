@@ -21,29 +21,19 @@ type ApprovalResponse struct {
 // ApprovalDecision represents the approval outcome.
 type ApprovalDecision string
 
-// ApprovalDecision constants.
-const (
-	ApprovalApproved ApprovalDecision = "approved"
-	ApprovalRejected ApprovalDecision = "rejected"
-)
+// ApprovalApproved releases the specified node. Use [Graph.Reject] to decline the entire group.
+const ApprovalApproved ApprovalDecision = "approved"
 
 // NodeMiddleware wraps node execution.
 // This runs for every node during graph execution.
 // Output type is fixed to Message for agent workflows.
 type NodeMiddleware func(next NodeFunc) NodeFunc
 
-// RunFunc is the function signature for graph execution.
-// Input is []message.Message (conversation history), output is Message (response).
+// RunFunc returns a lazy sequence of messages and errors for one invocation.
 type RunFunc func(ctx context.Context, input []message.Message) iter.Seq2[message.Message, error]
 
-// RunMiddleware wraps the entire graph execution (Run/Resume).
-// Unlike node middleware which runs for every node, run middleware
-// intercepts the input before execution starts and the final output after.
-// This is useful for:
-//   - Input validation/guardrails (check user input once at start)
-//   - Output validation/guardrails (check final output once at end)
-//   - Logging/observability at the run level
-//   - Request/response transformation
+// RunMiddleware wraps Run, Resume and Continue. To observe completion,
+// wrap the returned iterator and propagate its terminal error.
 type RunMiddleware func(next RunFunc) RunFunc
 
 // Executor runs the graph.
@@ -80,6 +70,7 @@ type ExecutionConfig struct {
 // CheckpointConfig holds checkpointing configuration.
 // This enables state persistence, fault tolerance, and resume capabilities.
 type CheckpointConfig struct {
+	now      func() time.Time
 	Workflow checkpoint.Workflow
 	// Checkpointer handles state persistence.
 	Checkpointer checkpoint.Checkpointer

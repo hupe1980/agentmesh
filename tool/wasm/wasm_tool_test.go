@@ -257,9 +257,10 @@ func TestSandboxPolicy_Timeout(t *testing.T) {
 		},
 	}
 
-	// Create custom policy with short timeout
+	// Allow for cold guest startup under the race detector. The policy
+	// must still expire well before the independent caller deadline.
 	policy := wasm.ComputeOnlyPolicy()
-	policy.Timeout = 100 * time.Millisecond
+	policy.Timeout = time.Second
 
 	tool, err := wasm.NewWASMTool(
 		ctx,

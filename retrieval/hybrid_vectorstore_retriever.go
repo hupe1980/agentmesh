@@ -79,16 +79,7 @@ func (r *HybridVectorStoreRetriever) Retrieve(ctx context.Context, query string)
 		return nil, err
 	}
 
-	results := make([]Document, len(docs))
-	for i, doc := range docs {
-		results[i] = Document{
-			PageContent: doc.Content,
-			Score:       doc.Score,
-			Metadata:    doc.Metadata,
-		}
-	}
-
-	return results, nil
+	return vectorDocuments(ctx, docs)
 }
 
 // WithHybridK sets the maximum number of documents to retrieve.

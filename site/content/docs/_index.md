@@ -5,12 +5,12 @@ sort_by = "weight"
 template = "section.html"
 +++
 
-## Start with a visible result
+## Run your first Go tool
 
 Use Go 1.26.10 or later. The first run downloads Go modules. The example runs locally without an API key.
 
 ```sh
-go run github.com/hupe1980/agentmesh/examples/quickstart@v0.2.0
+go run github.com/hupe1980/agentmesh/examples/quickstart@v0.3.0
 ```
 
 ```text
@@ -20,11 +20,11 @@ Ship 42 items.
 
 The tool calculates the count. The scripted model supplies the final sentence.
 
-[Read the complete program](@/docs/getting-started.md) or open the [compiled example](https://github.com/hupe1980/agentmesh/tree/v0.2.0/examples/quickstart/).
+[Read the complete program](@/docs/getting-started.md) or open the [example source](https://github.com/hupe1980/agentmesh/tree/v0.3.0/examples/quickstart/).
 
-## Pick the next step
+## Choose an example
 
-Run these commands from the root of the [v0.2.0 source tree](https://github.com/hupe1980/agentmesh/tree/v0.2.0/).
+Run these commands from the root of the [v0.3.0 source tree](https://github.com/hupe1980/agentmesh/tree/v0.3.0/).
 
 | I want to | Read | Try |
 | --- | --- | --- |
@@ -38,7 +38,11 @@ Run these commands from the root of the [v0.2.0 source tree](https://github.com/
 | Take a value from a reviewer | [Resume with input](@/docs/checkpointing.md) | `go run ./examples/human_pause` |
 | Test a failed run | [Testing](@/docs/testing.md) | `go test ./graph -run TestPauseSaveFailure` |
 
-## What a step guarantees
+## Review document evidence
+
+[Extract fields with sources](@/docs/field-review.md) in one model call. Compare competing values and translate a result back to its [original source bytes](@/docs/vectorstore.md#index-an-immutable-revision).
+
+## What happens if a step fails?
 
 Active nodes read the previous snapshot. After all succeed, the runtime applies
 updates in node-name order. A failure prevents publication of that step's state.

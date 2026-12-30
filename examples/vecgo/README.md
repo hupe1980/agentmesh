@@ -14,3 +14,5 @@ one owner. Use stable IDs to retry after an interrupted write and reopen after
 `vecgo.ErrRecoveryRequired`. Old versions can retain deleted records.
 See the [vector store guide](../../site/content/docs/vectorstore.md) for
 supported metadata types and recovery steps.
+
+The adapter uses exact cosine search. The [ranking benchmark](../../benchmark_test/hybrid/README.md) compares native dense ranking with keyword and hybrid retrieval on synthetic data.

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hupe1980/agentmesh/internal/diagnostic"
 	"github.com/hupe1980/agentmesh/internal/safego"
 
 	"github.com/hupe1980/agentmesh/event"
@@ -16,10 +17,7 @@ import (
 	"github.com/hupe1980/agentmesh/trace"
 )
 
-const (
-	toolField   = "tool"
-	toolIDField = "tool_id"
-)
+const toolField = "tool"
 
 // Call represents a single tool invocation request.
 //
@@ -61,8 +59,8 @@ type ExecutionResult struct {
 type Executor interface {
 	// Execute returns a batch error and no results for failed preflight.
 	// Otherwise each input has a matching result in order, even after errors.
-	// Check both the batch error and each result. A skipped tool did not run.
-	// An interrupted call can have an unknown external outcome.
+	// Check both the batch error and each result. Check ErrOutcomeUnknown
+	// before ErrSkipped if a tool can return an executor sentinel.
 	Execute(ctx context.Context, calls []Call) ([]ExecutionResult, error)
 }
 
@@ -353,15 +351,14 @@ func executeSingleTool(ctx context.Context, call Call, t Tool) ExecutionResult {
 	tp := trace.FromContext(ctx)
 	tracer := tp.Tracer("agentmesh.tool")
 	ctx, span := tracer.Start(ctx, "tool.execute",
-		trace.Attr{Key: "tool.name", Value: call.Name},
-		trace.Attr{Key: "tool.id", Value: call.ID})
+		trace.Attr{Key: "tool.name", Value: call.Name})
 	var toolErr error
 	defer func() {
-		span.End(toolErr)
+		span.End(diagnostic.SafeError(toolErr))
 	}()
 
 	logger := logging.FromContext(ctx)
-	logger.Debug("tool execution starting", toolField, call.Name, toolIDField, call.ID)
+	logger.Debug("tool execution starting", toolField, call.Name)
 
 	mp := metrics.FromContext(ctx)
 	startTime := time.Now()
@@ -373,8 +370,7 @@ func executeSingleTool(ctx context.Context, call Call, t Tool) ExecutionResult {
 		Type:      event.EventToolStart,
 		Timestamp: startTime,
 		Data: map[string]any{
-			toolField:   call.Name,
-			toolIDField: call.ID,
+			toolField: call.Name,
 		},
 	})
 
@@ -390,7 +386,9 @@ func executeSingleTool(ctx context.Context, call Call, t Tool) ExecutionResult {
 	if ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
 		err = errors.Join(err, ctx.Err())
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	// Only the executor can certify that a call never started. A tool
+	// returning ErrSkipped has already run, so its effect is uncertain.
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, ErrSkipped) {
 		err = errors.Join(ErrOutcomeUnknown, err)
 	}
 	result.Duration = time.Since(startTime)
@@ -404,7 +402,7 @@ func executeSingleTool(ctx context.Context, call Call, t Tool) ExecutionResult {
 		toolErr = err
 		errorCounter := mp.Counter("tool.errors")
 		errorCounter.Add(ctx, 1, metrics.Attr{Key: toolField, Value: call.Name})
-		logger.Error("tool execution failed", toolField, call.Name, "error", err, "duration_ms", result.Duration.Milliseconds())
+		logger.Error("tool execution failed", toolField, call.Name, "failure", diagnostic.Class(err), "duration_ms", result.Duration.Milliseconds())
 
 		// Publish tool error event
 		event.Publish(ctx, event.Event{
@@ -412,10 +410,9 @@ func executeSingleTool(ctx context.Context, call Call, t Tool) ExecutionResult {
 			Timestamp: time.Now(),
 			Data: map[string]any{
 				toolField:     call.Name,
-				toolIDField:   call.ID,
 				"duration_ms": result.Duration.Milliseconds(),
 			},
-			Error: err.Error(),
+			Error: diagnostic.Class(err),
 		})
 
 		result.Error = err
@@ -430,7 +427,6 @@ func executeSingleTool(ctx context.Context, call Call, t Tool) ExecutionResult {
 		Timestamp: time.Now(),
 		Data: map[string]any{
 			toolField:     call.Name,
-			toolIDField:   call.ID,
 			"duration_ms": result.Duration.Milliseconds(),
 		},
 	})

@@ -15,6 +15,7 @@ import (
 
 // ModelNodeConfig holds configuration for creating a model node function.
 type ModelNodeConfig struct {
+	batch        toolBatchLimits
 	review       *ToolReview
 	Name         string                      // Executor name for identification
 	Middleware   []model.Middleware          // Model middleware chain
@@ -130,6 +131,7 @@ func WithModelResponseKey(key graph.Key[message.Message]) ModelNodeOption {
 }
 
 // NewModelNodeFunc creates a graph.NodeFunc that executes a model.
+// Direct nodes enforce the default limits in [WithToolBatchLimits].
 //
 // The function:
 //   - Creates a model executor with the provided model and middleware
@@ -171,8 +173,9 @@ func NewModelNodeFunc(mdl model.Model, opts ...ModelNodeOption) (graph.NodeFunc,
 	}
 
 	cfg := &ModelNodeConfig{
+		batch:      defaultToolBatchLimits(),
 		Name:       "model",
-		ToolTarget: "tool",
+		ToolTarget: toolNodeName,
 		NextTarget: graph.END,
 	}
 
@@ -251,7 +254,7 @@ func NewModelNodeFunc(mdl model.Model, opts ...ModelNodeOption) (graph.NodeFunc,
 				return graph.Fail(err)
 			}
 
-			if resp == nil || resp.Message == nil {
+			if resp == nil || validate.NotNil(resp.Message, "model response") != nil {
 				return graph.Fail(model.ErrNoResponse)
 			}
 			if resp.Partial {
@@ -280,16 +283,8 @@ func NewModelNodeFunc(mdl model.Model, opts ...ModelNodeOption) (graph.NodeFunc,
 		if err != nil {
 			return graph.Fail(err)
 		}
-		if message.HasToolCalls(answer) {
-			cmd := graph.Reply(answer)
-			if cfg.review != nil {
-				proposal, err := cfg.review.proposal(ctx, convertToolCalls(answer.(*message.AIMessage).ToolCalls), registry)
-				if err != nil {
-					return graph.Fail(err)
-				}
-				cmd.With(graph.SetValue(proposalKey, proposal))
-			}
-			return cmd.To(cfg.ToolTarget)
+		if ai, ok := answer.(*message.AIMessage); ok && len(ai.ToolCalls) > 0 {
+			return cfg.propose(ctx, ai, registry)
 		}
 
 		// Route to configured next target (default: END)
@@ -300,6 +295,21 @@ func NewModelNodeFunc(mdl model.Model, opts ...ModelNodeOption) (graph.NodeFunc,
 		}
 		return cmd.To(cfg.NextTarget)
 	}, nil
+}
+
+func (cfg *ModelNodeConfig) propose(ctx context.Context, ai *message.AIMessage, registry map[string]tool.Tool) (*graph.Command, error) {
+	if err := cfg.batch.check(ai.ToolCalls); err != nil {
+		return graph.Fail(err)
+	}
+	cmd := graph.Reply(ai)
+	if cfg.review != nil {
+		proposal, err := cfg.review.proposal(ctx, convertToolCalls(ai.ToolCalls), registry)
+		if err != nil {
+			return graph.Fail(err)
+		}
+		cmd.With(graph.SetValue(proposalKey, proposal))
+	}
+	return cmd.To(cfg.ToolTarget)
 }
 
 func resolveAnswer(ctx context.Context, msg message.Message, tools []tool.Tool) (message.Message, error) {

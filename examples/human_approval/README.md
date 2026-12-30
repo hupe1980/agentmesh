@@ -1,18 +1,13 @@
 # Review a shipping request
 
-The program simulates one reviewer and prints the approved task. No shipment is sent.
-The first iterator stops before approval. The second submits the original `PauseID` with
-a named decision.
-
-Run from the repository root.
+Pause before the shipping step and inspect the saved task. Each command starts a new job. No shipment is sent.
 
 ```sh
 go run ./examples/human_approval
+go run ./examples/human_approval deny
 ```
 
-To try denial, change `ApprovalApproved` to `ApprovalRejected`. The run returns
-`ErrApprovalRejected` without reaching the shipping step. In a host application
-authorize the reviewer, serialize writers per run, and keep the original ID with the
-displayed action. A stale response must trigger a new review.
+Approval resumes the graph. `Reject` ends the whole job. To defer, leave the pause pending.
+Authorize the reviewer in the host, serialize writers per run and keep the original pause ID with the displayed action.
 
 [Source](main.go) · [Guide](../../site/content/docs/checkpointing.md)

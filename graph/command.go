@@ -1,6 +1,10 @@
 package graph
 
-import "github.com/hupe1980/agentmesh/message"
+import (
+	"errors"
+	"github.com/hupe1980/agentmesh/message"
+	"time"
+)
 
 // Command is what a node returns: state updates and next targets.
 //
@@ -53,8 +57,9 @@ import "github.com/hupe1980/agentmesh/message"
 //	    return graph.Fail(err)
 //	}
 type Command struct {
-	Updates Updates  // State changes
-	Next    []string // Next nodes to execute (or END)
+	waitUntil time.Time
+	Updates   Updates  // State changes
+	Next      []string // Next nodes to execute (or END)
 }
 
 // To creates a Command that routes to the specified targets without updates.
@@ -85,7 +90,9 @@ func Fail(err error) (*Command, error) {
 
 // CommandBuilder accumulates updates before creating a Command.
 type CommandBuilder struct {
-	updates Updates
+	waitUntil   time.Time
+	invalidWait bool
+	updates     Updates
 }
 
 // Cmd creates an empty CommandBuilder for incremental building.
@@ -150,13 +157,38 @@ func Set[T any](key Key[T], value T) *CommandBuilder {
 	}
 }
 
+// WaitUntil defers all successors until the given absolute time. Use it on
+// one scheduling node with a checkpointer and no after-review. The host
+// resumes the job when due. It does not sleep inside the node.
+func (b *CommandBuilder) WaitUntil(at time.Time) *CommandBuilder {
+	at = at.UTC()
+	if !b.waitUntil.IsZero() || at.IsZero() || at.Year() < 1 || at.Year() > 9999 {
+		b.invalidWait = true
+	}
+	b.waitUntil = at
+	return b
+}
+
 // To creates a Command with the accumulated updates and specified targets.
 //
 // Example:
 //
 //	return graph.Set(key, val).To("next")
 func (b *CommandBuilder) To(targets ...string) (*Command, error) {
-	return &Command{Updates: b.updates, Next: targets}, nil
+	if b.invalidWait {
+		return Fail(errors.New("graph: expected one valid deadline"))
+	}
+	if !b.waitUntil.IsZero() {
+		if len(targets) == 0 {
+			return Fail(errors.New("graph: wait requires a successor"))
+		}
+		for _, target := range targets {
+			if target == END {
+				return Fail(errors.New("graph: cannot wait at end"))
+			}
+		}
+	}
+	return &Command{Updates: b.updates, Next: targets, waitUntil: b.waitUntil}, nil
 }
 
 // End is shorthand for To(END).

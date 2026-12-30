@@ -1,15 +1,12 @@
-# Run a container-backed tool
+# Run a fixed command in Docker
 
-A model requests HTTP headers using a containerized curl command. This requires a Docker
-daemon, image access and outbound access to httpbin.org. Use a disposable development
-environment. The model can influence the URL and arguments. Restrict destinations and
-privileges before adapting this tool.
-
-Set `OPENAI_API_KEY` in your environment. This example makes billable model requests.
-Run from the repository root.
+Start Docker and make sure `alpine:3.24` is available locally. Run from the repository root.
 
 ```sh
+docker pull alpine:3.24
 go run ./examples/docker_tool
 ```
+
+The tool accepts one argument vector and prints `order ready`. It needs no model key or container network access. Review the image entrypoint and pin the image digest in production.
 
 [Source](main.go) · [Guide](../../site/content/docs/tools.md)

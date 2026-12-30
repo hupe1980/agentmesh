@@ -152,7 +152,10 @@ func TestExecutor_NoResponse(t *testing.T) {
 	resp, err := model.Last(executor.Generate(context.Background(), req))
 	assert.Error(t, err)
 	assert.Nil(t, resp)
-	assert.Equal(t, model.ErrNoResponse, err)
+	require.ErrorIs(t, err, model.ErrNoResponse)
+	var incomplete *model.IncompleteResponseError
+	require.ErrorAs(t, err, &incomplete)
+	require.Equal(t, model.IncompletePartial, incomplete.Kind)
 }
 
 // TestExecutor_CancelledContext tests context cancellation handling

@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hupe1980/agentmesh/embedding"
+	"github.com/hupe1980/agentmesh/internal/memoryrecord"
 	"github.com/hupe1980/agentmesh/internal/validate"
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/vectorstore"
@@ -22,10 +23,10 @@ import (
 
 // Metadata keys for VectorStore documents.
 const (
-	metaKeySession     = "_session"
+	metaKeySession     = memoryrecord.Session
 	metaKeyMessageType = "_msg_type"
 	metaKeyMessageData = "_msg_data"
-	metaKeyTimestamp   = "_timestamp"
+	metaKeyTimestamp   = memoryrecord.Timestamp
 )
 
 // VectorMemoryOptions configures VectorMemory behavior.
@@ -48,7 +49,8 @@ type VectorMemory struct {
 
 // NewVectorMemory creates a new vector-based memory store.
 // The embedder is required for generating embeddings.
-// Optional VectorMemoryOptions can provide a custom VectorStore backend.
+// A store supplied with [WithStore] remains caller-owned. Recent reads
+// require ScanNamespace and session clearing requires ClearNamespace.
 func NewVectorMemory(embedder embedding.Embedder, opts ...func(*VectorMemoryOptions)) *VectorMemory {
 	options := &VectorMemoryOptions{}
 	for _, opt := range opts {
@@ -176,13 +178,15 @@ func (vm *VectorMemory) encodeMessages(ctx context.Context, sessionID string, me
 var ErrUnsupportedNamespace = errors.New("memory: vector store lacks requested namespace operation")
 
 // ErrSessionMismatch indicates an absent or foreign session marker in a result.
-var ErrSessionMismatch = errors.New("memory: vector result does not belong to this session")
+var ErrSessionMismatch = memoryrecord.ErrSessionMismatch
 
 func (vm *VectorMemory) validateBackend() error {
 	return validate.All(validate.NotNil(vm.embedder, "embedder"), validate.NotNil(vm.store, "vector store"))
 }
 
 // Recall returns the closest matches for a query, or the newest messages otherwise.
+// For unfiltered recent reads the built-in in-memory store checks all session
+// markers while retaining at most the requested number of candidates.
 func (vm *VectorMemory) Recall(ctx context.Context, sessionID string, filter RecallFilter) ([]message.Message, error) {
 	docs, err := vm.selectDocuments(ctx, sessionID, filter)
 	if err != nil {
@@ -219,15 +223,8 @@ func (vm *VectorMemory) History(ctx context.Context, sessionID string, recent in
 			seen[matches[i].ID] = true
 		}
 	}
-	slices.SortFunc(docs, chronological)
+	slices.SortFunc(docs, memoryrecord.Compare)
 	return decodeMessages(ctx, docs)
-}
-
-func chronological(a, b vectorstore.Document) int {
-	if n := a.Timestamp.Compare(b.Timestamp); n != 0 {
-		return n
-	}
-	return strings.Compare(a.ID, b.ID)
 }
 
 func (vm *VectorMemory) selectDocuments(ctx context.Context, sessionID string, filter RecallFilter) ([]vectorstore.Document, error) {
@@ -244,6 +241,15 @@ func (vm *VectorMemory) selectDocuments(ctx context.Context, sessionID string, f
 	if filter.Query != "" {
 		return vm.search(ctx, sessionID, filter)
 	}
+	// A wrapper may enforce its own ScanNamespace policy. Only use the
+	// direct local path when no predicate could change the winning set.
+	if store, ok := vm.store.(*memorystore.Store); ok && filter.After == nil && filter.Before == nil && len(filter.Types) == 0 && len(filter.Metadata) == 0 {
+		docs, err := store.RecentMessages(ctx, sessionID, filter.K)
+		if err != nil {
+			return nil, err
+		}
+		return matchingDocuments(ctx, docs, filter)
+	}
 	scanner, ok := vm.store.(interface {
 		ScanNamespace(context.Context, string) ([]vectorstore.Document, error)
 	})
@@ -257,7 +263,7 @@ func (vm *VectorMemory) selectDocuments(ctx context.Context, sessionID string, f
 	if err := validateResults(ctx, sessionID, docs); err != nil {
 		return nil, err
 	}
-	slices.SortFunc(docs, func(a, b vectorstore.Document) int { return chronological(b, a) })
+	slices.SortFunc(docs, memoryrecord.NewestFirst)
 	return matchingDocuments(ctx, docs, filter)
 }
 
@@ -307,18 +313,8 @@ func validateResults(ctx context.Context, sessionID string, docs []vectorstore.D
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		doc := &docs[i]
-		if doc.Metadata[metaKeySession] != sessionID {
-			return ErrSessionMismatch
-		}
-		if doc.ID == "" {
-			return errors.New("memory: missing vector record ID")
-		}
-		stamp, _ := doc.Metadata[metaKeyTimestamp].(string)
-		var err error
-		doc.Timestamp, err = time.Parse(time.RFC3339Nano, stamp)
-		if err != nil {
-			return errors.New("memory: invalid vector record timestamp")
+		if err := memoryrecord.Validate(&docs[i], sessionID); err != nil {
+			return err
 		}
 	}
 	return ctx.Err()

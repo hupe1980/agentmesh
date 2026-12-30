@@ -8,6 +8,7 @@ import (
 	"github.com/hupe1980/agentmesh/internal/validate"
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/model"
+	"github.com/hupe1980/agentmesh/model/internal/terminal"
 	"github.com/hupe1980/agentmesh/tool"
 	"github.com/tmc/langchaingo/llms"
 )
@@ -337,11 +338,13 @@ func (m *Model) convertTools(tools []tool.Tool) []llms.Tool {
 // convertResponse converts a LangChainGo ContentResponse to AgentMesh Response.
 func (m *Model) convertResponse(resp *llms.ContentResponse) (*model.Response, error) {
 	if resp == nil || len(resp.Choices) == 0 || resp.Choices[0] == nil {
-		return nil, model.ErrNoResponse
+		return nil, terminal.Reject("")
 	}
 
 	choice := resp.Choices[0]
-
+	if err := validateChoice(choice); err != nil {
+		return nil, err
+	}
 	// Build message parts and tool calls from the response
 	var parts []message.Part
 	var toolCalls []message.ToolCall
@@ -353,20 +356,21 @@ func (m *Model) convertResponse(resp *llms.ContentResponse) (*model.Response, er
 
 	// Add tool calls if present
 	for _, tc := range choice.ToolCalls {
-		if tc.FunctionCall != nil {
-			parts = append(parts, message.FunctionCallPart{
-				FunctionCall: &message.FunctionCall{
-					ID:        tc.ID,
-					Name:      tc.FunctionCall.Name,
-					Arguments: tc.FunctionCall.Arguments,
-				},
-			})
-			toolCalls = append(toolCalls, message.ToolCall{
+		if tc.FunctionCall == nil {
+			return nil, terminal.Reject("")
+		}
+		parts = append(parts, message.FunctionCallPart{
+			FunctionCall: &message.FunctionCall{
 				ID:        tc.ID,
 				Name:      tc.FunctionCall.Name,
 				Arguments: tc.FunctionCall.Arguments,
-			})
-		}
+			},
+		})
+		toolCalls = append(toolCalls, message.ToolCall{
+			ID:        tc.ID,
+			Name:      tc.FunctionCall.Name,
+			Arguments: tc.FunctionCall.Arguments,
+		})
 	}
 
 	// Handle legacy FuncCall field
@@ -386,8 +390,13 @@ func (m *Model) convertResponse(resp *llms.ContentResponse) (*model.Response, er
 		})
 	}
 
+	for _, call := range toolCalls {
+		if !terminal.ValidCall(call) {
+			return nil, terminal.Reject("")
+		}
+	}
 	if len(parts) == 0 {
-		return nil, model.ErrNoResponse
+		return nil, terminal.Reject("")
 	}
 	msg := message.NewAIMessage(parts)
 	msg.ToolCalls = toolCalls
@@ -399,4 +408,23 @@ func (m *Model) convertResponse(resp *llms.ContentResponse) (*model.Response, er
 		Metadata:     choice.GenerationInfo,
 		Partial:      false,
 	}, nil
+}
+
+func validateChoice(choice *llms.ContentChoice) error {
+	tools := len(choice.ToolCalls) > 0 || choice.FuncCall != nil
+	switch choice.StopReason {
+	case "STOP":
+	case "", "stop", "end_turn", "stop_sequence":
+		if tools {
+			return terminal.Reject(choice.StopReason)
+		}
+	case "tool_use", "tool_calls":
+		if !tools {
+			return terminal.Reject(choice.StopReason)
+		}
+	default:
+		return terminal.Reject(choice.StopReason)
+	}
+
+	return nil
 }

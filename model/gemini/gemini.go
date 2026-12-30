@@ -13,6 +13,7 @@ import (
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/model"
 	"github.com/hupe1980/agentmesh/model/internal/content"
+	"github.com/hupe1980/agentmesh/model/internal/terminal"
 	"github.com/hupe1980/agentmesh/tool"
 	"google.golang.org/genai"
 )
@@ -284,17 +285,22 @@ func (m *Model) streamGenerate(
 
 	for resp, err := range m.client.GenerateContentStream(ctx, m.opts.model, *contents, cfg) {
 		if err != nil {
-			yield(nil, err)
+			yield(nil, terminal.StreamError(err, finishReason != ""))
 			return
 		}
 
-		if len(resp.Candidates) == 0 {
+		candidate, err := selectedCandidate(resp)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		if candidate == nil {
 			continue
 		}
-
-		candidate := resp.Candidates[0]
-
-		// Capture finish reason if available
+		if finishReason != "" {
+			yield(nil, terminal.Reject(""))
+			return
+		}
 		if candidate.FinishReason != genai.FinishReasonUnspecified {
 			finishReason = string(candidate.FinishReason)
 		}
@@ -332,10 +338,6 @@ func (m *Model) streamGenerate(
 		yield(nil, err)
 		return
 	}
-	if finishReason != string(genai.FinishReasonStop) {
-		yield(nil, fmt.Errorf("gemini: stream ended without STOP (%q): %w", finishReason, model.ErrNoResponse))
-		return
-	}
 	yield(finalResponse(textBuilder.String(), toolCalls, finishReason))
 }
 
@@ -355,21 +357,27 @@ func (m *Model) blockingGenerate(
 		return
 	}
 
-	if len(resp.Candidates) == 0 {
-		yield(nil, ErrNoCandidates)
+	candidate, err := selectedCandidate(resp)
+	if err != nil {
+		yield(nil, err)
 		return
 	}
-
-	candidate := resp.Candidates[0]
-
+	if candidate == nil {
+		yield(nil, terminal.Reject(""))
+		return
+	}
 	// Extract finish reason
 	finishReason := ""
 	if candidate.FinishReason != genai.FinishReasonUnspecified {
 		finishReason = string(candidate.FinishReason)
 	}
 
+	if finishReason != "STOP" {
+		yield(nil, terminal.Reject(finishReason))
+		return
+	}
 	if candidate.Content == nil {
-		yield(nil, ErrNoContent)
+		yield(nil, terminal.Reject(""))
 		return
 	}
 
@@ -399,17 +407,17 @@ func finalResponse(text string, calls []message.ToolCall, reason string) (*model
 	if text = strings.TrimSpace(text); text != "" {
 		parts = message.Parts{message.NewTextPart(text)}
 	}
-	if len(parts) == 0 && len(calls) == 0 {
-		return nil, ErrNoContent
-	}
-	if len(calls) > 0 && reason != string(genai.FinishReasonStop) {
-		return nil, fmt.Errorf("gemini: incomplete tool request: %w", model.ErrNoResponse)
+	if reason != "STOP" || len(parts) == 0 && len(calls) == 0 {
+		return nil, terminal.Reject(reason)
 	}
 	return &model.Response{Message: assistantMessage(parts, calls), FinishReason: reason}, nil
 }
 
 func toolCall(fn *genai.FunctionCall) (message.ToolCall, error) {
 	args := "{}"
+	if fn.Name == "" {
+		return message.ToolCall{}, terminal.Reject("")
+	}
 	if fn.Args != nil {
 		data, err := json.Marshal(fn.Args)
 		if err != nil {
@@ -695,3 +703,28 @@ func convertTypeToGemini(typeStr string) genai.Type {
 
 // Compile-time interface checks
 var _ model.Model = (*Model)(nil)
+
+// A usage-only frame may follow the selected candidate.
+func selectedCandidate(resp *genai.GenerateContentResponse) (*genai.Candidate, error) {
+	if resp == nil {
+		return nil, terminal.Reject("")
+	}
+	if resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != "" && resp.PromptFeedback.BlockReason != "BLOCK_REASON_UNSPECIFIED" {
+		return nil, terminal.Reject("SAFETY")
+	}
+	if len(resp.Candidates) == 0 {
+		return nil, nil
+	}
+	c := resp.Candidates[0]
+	if c == nil || c.Index != 0 {
+		return nil, terminal.Reject("")
+	}
+	if c.Content != nil {
+		for _, part := range c.Content.Parts {
+			if part == nil {
+				return nil, terminal.Reject("")
+			}
+		}
+	}
+	return c, nil
+}

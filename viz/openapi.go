@@ -125,21 +125,6 @@ paths:
       tags: [runs]
       summary: List all runs
       description: Returns a list of all execution runs with their status
-      parameters:
-        - name: status
-          in: query
-          required: false
-          description: Filter by run status
-          schema:
-            type: string
-            enum: [running, completed, failed, paused]
-        - name: limit
-          in: query
-          required: false
-          description: Maximum number of runs to return
-          schema:
-            type: integer
-            default: 100
       responses:
         '200':
           description: List of runs
@@ -309,7 +294,7 @@ paths:
               properties:
                 action:
                   type: string
-                  enum: [pause, resume, stop, restart]
+                  enum: [pause, resume, stop]
                   description: Control action to perform
                 target:
                   type: integer
@@ -353,28 +338,53 @@ paths:
                     items:
                       $ref: '#/components/schemas/TestSuite'
 
-  /api/tests/suite:
     post:
       tags: [tests]
-      summary: Create test suite
-      description: Creates a new test suite with test cases
+      summary: Register a new test suite
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/TestSuiteCreate'
+              $ref: '#/components/schemas/TestSuite'
       responses:
-        '200':
-          description: Test suite created
-        '400':
-          description: Invalid test suite definition
+        '200': {description: Suite created}
+        '400': {description: Invalid suite}
+        '409': {description: Suite ID already exists}
 
-  /api/tests/run:
+  /api/tests/{suiteId}:
+    parameters:
+      - $ref: '#/components/parameters/SuiteID'
+    get:
+      tags: [tests]
+      summary: Get a suite
+      responses:
+        '200': {description: Registered suite}
+        '404': {description: Unknown suite}
+    put:
+      tags: [tests]
+      summary: Replace a suite at this ID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TestSuite'
+      responses:
+        '200': {description: Suite stored}
+        '400': {description: Invalid suite}
+    delete:
+      tags: [tests]
+      summary: Remove the suite definition
+      responses:
+        '200': {description: Suite removed}
+
+  /api/tests/{suiteId}/run:
+    parameters:
+      - $ref: '#/components/parameters/SuiteID'
     post:
       tags: [tests]
-      summary: Run tests
-      description: Executes tests from a test suite
+      summary: Run selected cases or send an empty JSON object for all
       requestBody:
         required: true
         content:
@@ -382,45 +392,60 @@ paths:
             schema:
               type: object
               properties:
-                suite_id:
-                  type: string
-                graph_id:
-                  type: string
-              required: [suite_id, graph_id]
+                tests: {type: array, items: {type: string}}
+                tags: {type: array, items: {type: string}}
+                parallel: {type: integer}
+                update_golden: {type: boolean}
       responses:
         '200':
-          description: Test results
+          description: Completed results in suite order
           content:
             application/json:
               schema:
                 type: object
                 properties:
+                  total_tests: {type: integer}
+                  passed: {type: integer}
+                  failed: {type: integer}
+                  errors: {type: integer}
                   results:
                     type: array
                     items:
                       $ref: '#/components/schemas/TestResult'
+        '400': {description: Invalid request}
+        '404': {description: Unknown suite}
 
-  /api/tests/{suiteId}/{testName}:
-    delete:
+  /api/tests/{suiteId}/history:
+    parameters:
+      - $ref: '#/components/parameters/SuiteID'
+    get:
       tags: [tests]
-      summary: Delete test
-      description: Removes a test case from a suite
+      summary: Get one case history
       parameters:
-        - name: suiteId
-          in: path
-          required: true
-          schema:
-            type: string
-        - name: testName
-          in: path
-          required: true
-          schema:
-            type: string
+        - {name: test, in: query, required: true, schema: {type: string}}
       responses:
-        '200':
-          description: Test deleted
-        '404':
-          description: Test not found
+        '200': {description: Case history}
+        '404': {description: No history}
+
+  /api/tests/{suiteId}/compare:
+    parameters:
+      - $ref: '#/components/parameters/SuiteID'
+    post:
+      tags: [tests]
+      summary: Compare two test runs in one suite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [base_run_id, compare_run_id]
+              properties:
+                base_run_id: {type: string}
+                compare_run_id: {type: string}
+      responses:
+        '200': {description: Comparison}
+        '404': {description: Unknown test run}
 
   /ws:
     get:
@@ -449,7 +474,14 @@ paths:
           description: Invalid WebSocket request
 
 components:
+  parameters:
+    SuiteID: {name: suiteId, in: path, required: true, schema: {type: string}}
   schemas:
+    RunStatus:
+      type: string
+      enum: [pending, running, completed, failed, paused, waiting, canceled, denied, reconciliation_required, closed]
+      description: Denied and closed runs remain stopped. Reconciliation requires checking the receiving service.
+
     RunSummary:
       type: object
       properties:
@@ -458,8 +490,7 @@ components:
         graph_id:
           type: string
         status:
-          type: string
-          enum: [running, completed, failed, paused]
+          $ref: '#/components/schemas/RunStatus'
         start_time:
           type: string
           format: date-time
@@ -502,7 +533,7 @@ components:
         type:
           type: string
           example: interrupt
-          description: Includes graph_start, graph_complete, graph_error, checkpoint, checkpoint_load, checkpoint_error, interrupt and resume
+          description: Includes graph_start, graph_complete, graph_error, checkpoint, checkpoint_load, checkpoint_error, interrupt, resume, review_denied, reconciliation_required and review_closed
         timestamp:
           type: string
           format: date-time
@@ -516,7 +547,7 @@ components:
           properties:
             metadata:
               type: object
-              description: Interrupts report phase, pending count and durability
+              description: Interrupts report phase, pending count and durability. Review outcomes report phase and count only.
               additionalProperties: true
             est_cost_usd:
               type: number
@@ -530,6 +561,8 @@ components:
     Analytics:
       type: object
       properties:
+        status:
+          $ref: '#/components/schemas/RunStatus'
         truncated:
           type: boolean
           description: Totals cover only retained events
@@ -589,71 +622,35 @@ components:
 
     TestSuite:
       type: object
+      required: [id, graph_id, tests]
       properties:
-        suite_id:
-          type: string
-        graph_id:
-          type: string
+        id: {type: string, minLength: 1}
+        name: {type: string}
+        graph_id: {type: string, minLength: 1}
         tests:
           type: array
+          minItems: 1
           items:
             $ref: '#/components/schemas/TestCase'
 
-    TestSuiteCreate:
-      type: object
-      properties:
-        suite_id:
-          type: string
-        graph_id:
-          type: string
-        tests:
-          type: array
-          items:
-            type: object
-            properties:
-              name:
-                type: string
-              input:
-                type: object
-                additionalProperties: true
-              expected_output:
-                type: object
-                additionalProperties: true
-      required: [suite_id, graph_id, tests]
-
     TestCase:
       type: object
+      required: [name]
       properties:
-        name:
-          type: string
-        input:
-          type: object
-        expected_output:
-          type: object
-        last_run:
-          type: string
-          format: date-time
-          nullable: true
-        status:
-          type: string
-          enum: [passed, failed, not_run]
+        name: {type: string, minLength: 1}
+        input: {type: object}
+        expected: {type: object}
+        timeout: {type: integer, minimum: 0, description: Timeout in nanoseconds}
+        tags: {type: array, items: {type: string}}
 
     TestResult:
       type: object
       properties:
-        test_name:
-          type: string
-        passed:
-          type: boolean
-        actual_output:
-          type: object
-        expected_output:
-          type: object
-        error:
-          type: string
-          nullable: true
-        duration:
-          type: number
-          description: Test duration in seconds
+        id: {type: string}
+        test_name: {type: string}
+        status: {type: string, enum: [passed, failed, skipped, error]}
+        actual: {type: object, nullable: true}
+        expected: {type: object, nullable: true}
+        duration: {type: integer, description: Duration in nanoseconds}
 `
 }

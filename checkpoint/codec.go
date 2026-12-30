@@ -10,9 +10,14 @@ import (
 	"github.com/hupe1980/agentmesh/message"
 )
 
-// Value kinds are separate from user data. In particular a map with a "type"
-// key is never interpreted as an instruction to instantiate an object.
+const snapshotFormat = 3
+
+// A reader that ignores the deadline could dispatch early.
+const scheduledFormat = 4
+
 type snapshot Checkpoint
+
+// Store value kinds separately so a user's "type" key remains ordinary data.
 type wire struct {
 	*snapshot
 	Format       int               `json:"format"`
@@ -38,7 +43,10 @@ func encodeValue(v any) (any, string) {
 func (cp Checkpoint) MarshalJSON() ([]byte, error) {
 	cp.State = maps.Clone(cp.State)
 	cp.PendingWrites = slices.Clone(cp.PendingWrites)
-	w := wire{snapshot: (*snapshot)(&cp), Format: 2, Kinds: map[string]string{}, PendingKinds: map[int]string{}}
+	w := wire{snapshot: (*snapshot)(&cp), Format: snapshotFormat, Kinds: map[string]string{}, PendingKinds: map[int]string{}}
+	if !cp.WaitUntil.IsZero() {
+		w.Format = scheduledFormat
+	}
 	for k, v := range cp.State {
 		if x, kind := encodeValue(v); kind != "" {
 			cp.State[k] = x
@@ -53,6 +61,7 @@ func (cp Checkpoint) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(w)
 }
+
 func decodeValue(v any, kind string) (any, error) {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -87,7 +96,11 @@ func (cp *Checkpoint) UnmarshalJSON(data []byte) error {
 	if err := d.Decode(&w); err != nil {
 		return err
 	}
-	if w.Format != 2 {
+	expected := snapshotFormat
+	if !result.WaitUntil.IsZero() {
+		expected = scheduledFormat
+	}
+	if w.Format != expected {
 		return fmt.Errorf("unsupported checkpoint format %d", w.Format)
 	}
 	for k, kind := range w.Kinds {
@@ -109,6 +122,12 @@ func (cp *Checkpoint) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		result.PendingWrites[i].Value = v
+	}
+	if err := (*Checkpoint)(&result).validateWait(); err != nil {
+		return err
+	}
+	if err := (*Checkpoint)(&result).validateStop(); err != nil {
+		return err
 	}
 	*cp = Checkpoint(result)
 	return nil

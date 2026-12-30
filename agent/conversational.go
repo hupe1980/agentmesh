@@ -143,7 +143,13 @@ func completeTurn(ctx context.Context, wrapped *graph.Graph, mem memory.Memory, 
 	}
 	turn = append(turn, reply.Clone())
 	if err := mem.Store(ctx, id, turn); err != nil {
-		return graph.Fail(fmt.Errorf("agent/conversational: store: %w", err))
+		// The writer owns turn and may have mutated it before failing.
+		failed := &ConversationStoreError{cause: err, turn: make([]message.Message, 0, len(input)+1)}
+		for _, m := range input {
+			failed.turn = append(failed.turn, m.Clone())
+		}
+		failed.turn = append(failed.turn, reply.Clone())
+		return graph.Fail(failed)
 	}
 	return graph.Reply(reply).End()
 }

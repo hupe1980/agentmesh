@@ -1,14 +1,19 @@
 package tool
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/hupe1980/agentmesh/internal/diagnostic"
+)
 
 var (
-	// ErrSkipped means the executor did not invoke this tool.
-	ErrSkipped = errors.New("tool: call skipped")
+	// ErrSkipped is reserved for calls the executor did not invoke.
+	// If a tool returns this marker, ErrOutcomeUnknown takes precedence.
+	ErrSkipped = diagnostic.ErrSkipped
 
 	// ErrOutcomeUnknown marks an interrupted invocation. Check the downstream
 	// receipt before retrying an operation that might have taken effect.
-	ErrOutcomeUnknown = errors.New("tool: outcome unknown")
+	ErrOutcomeUnknown = diagnostic.ErrOutcomeUnknown
 
 	// ErrNilOutputSchema is returned when an output schema is nil.
 	ErrNilOutputSchema = errors.New("tool/set_model_response: nil output schema")
@@ -19,9 +24,7 @@ var (
 	// ErrEmptyQuery is returned when a query is empty.
 	ErrEmptyQuery = errors.New("tool: query cannot be empty")
 
-	// ErrInvalidAgentResult is returned when an agent returns an invalid result.
-	ErrInvalidAgentResult = errors.New("tool/handoff: agent returned invalid result")
-
-	// ErrNoAgentMessages is returned when an agent produces no messages.
-	ErrNoAgentMessages = errors.New("tool/handoff: agent produced no messages")
+	// ErrInvalidAgentResult means the worker ended without a committed
+	// text-only assistant reply or still had pending tool calls.
+	ErrInvalidAgentResult = errors.New("tool/handoff: expected a completed text answer")
 )

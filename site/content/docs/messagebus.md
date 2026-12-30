@@ -24,7 +24,7 @@ pressure. Only use one if combining preserves your algorithm's semantics.
 
 ## Choose a backend
 
-The [Redis adapter](https://github.com/hupe1980/agentmesh/tree/v0.2.0/pregel/redis/) supplies mailbox operations.
+The [Redis adapter](https://github.com/hupe1980/agentmesh/tree/v0.3.0/pregel/redis/) supplies mailbox operations.
 Provide unique namespaces and test failure behavior. A backend can fail after
 accepting part of a batch. Cleanup, redelivery and idempotent application
 operations remain deployment concerns. For ordinary graph workflows, start

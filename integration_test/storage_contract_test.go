@@ -49,6 +49,175 @@ func TestStorageContract(t *testing.T) {
 	})
 }
 
+func TestDeniedStore(t *testing.T) {
+	t.Run("memory", func(t *testing.T) {
+		m := checkpoint.NewInMemoryCheckpointer()
+		checkDeniedStores(t, func() checkpoint.Checkpointer { return m })
+	})
+	t.Run("signed", func(t *testing.T) {
+		m := checkpoint.NewInMemoryCheckpointer(checkpoint.WithSigning(make([]byte, 32)))
+		checkDeniedStores(t, func() checkpoint.Checkpointer { return m })
+	})
+	t.Run("sqlite", func(t *testing.T) {
+		checkDeniedStores(t, sqlStore(t, "sqlite3", filepath.Join(t.TempDir(), "denials.db")))
+	})
+}
+
+// Both outcomes have the same caller-visible error. Only a fresh read can
+// establish whether another decision is still possible.
+type interruptedDenial struct {
+	checkpoint.Checkpointer
+	accepted bool
+}
+
+func (s interruptedDenial) Save(ctx context.Context, cp *checkpoint.Checkpoint) error {
+	if s.accepted {
+		if err := s.Checkpointer.Save(ctx, cp); err != nil {
+			return err
+		}
+	}
+	return context.DeadlineExceeded
+}
+
+func TestDeniedStoreWriteRecovery(t *testing.T) {
+	for _, accepted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("accepted=%t", accepted), func(t *testing.T) {
+			ctx := t.Context()
+			open := sqlStore(t, "sqlite3", filepath.Join(t.TempDir(), "interrupted.db"))
+			build := func(s checkpoint.Checkpointer) *graph.Graph {
+				g, err := graph.New().Node("ship", func(context.Context, graph.Scope) (*graph.Command, error) {
+					panic("unexpected dispatch")
+				}, graph.END).Start("ship").InterruptBefore("ship").WithWorkflow("denial", 1).WithCheckpointer(s, "job").Build()
+				require.NoError(t, err)
+				return g
+			}
+			_, err := graph.Collect(build(open()).Run(ctx, nil))
+			var pause *graph.InterruptError
+			require.ErrorAs(t, err, &pause)
+			g := build(interruptedDenial{open(), accepted})
+			err = g.Reject(ctx, "job", pause.PauseID, "operator")
+			require.ErrorIs(t, err, graph.ErrReviewSave)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			reopened := open()
+			cp, err := reopened.Load(ctx, "job")
+			require.NoError(t, err)
+			require.NotNil(t, cp)
+			require.Equal(t, !accepted, cp.HasPendingApprovals())
+			require.Equal(t, accepted, cp.Stop != nil)
+			err = build(reopened).Reject(ctx, "job", pause.PauseID, "operator")
+			if accepted {
+				require.ErrorIs(t, err, graph.ErrStaleApproval)
+			} else {
+				require.NoError(t, err)
+			}
+			history, err := open().GetApprovalHistory(ctx, "job")
+			require.NoError(t, err)
+			require.Len(t, history, 1)
+			require.Equal(t, "denied", history[0].Decision)
+		})
+	}
+}
+
+func checkDeniedStores(t *testing.T, open openStore) {
+	t.Helper()
+	t.Run("plain", func(t *testing.T) { checkDeniedStore(t, open) })
+	t.Run("encrypted", func(t *testing.T) {
+		checkDeniedStore(t, func() checkpoint.Checkpointer {
+			s, err := checkpoint.NewMultiKeyCheckpointer(open(), make([]byte, 32))
+			require.NoError(t, err)
+			return s
+		})
+	})
+}
+
+func checkDeniedStore(t *testing.T, open openStore) {
+	t.Helper()
+	for _, phase := range []string{"before", "after"} {
+		t.Run(phase, func(t *testing.T) {
+			const id, reviewer = "denial", "operator-42"
+			ctx := t.Context()
+			calls := 0
+			build := func(store checkpoint.Checkpointer) *graph.Graph {
+				g, err := graph.New().Node("ship", func(context.Context, graph.Scope) (*graph.Command, error) {
+					calls++
+					return graph.Reply(message.NewAIMessageFromText("accepted")).End()
+				}, graph.END).Start("ship").InterruptBefore("ship").InterruptAfter("ship").
+					WithWorkflow("denial", 1).WithCheckpointer(store, id).Build()
+				require.NoError(t, err)
+				return g
+			}
+			_, err := graph.Collect(build(open()).Run(ctx, nil, graph.WithMaxIterations(1)))
+			var pause *graph.InterruptError
+			require.ErrorAs(t, err, &pause)
+			before := pause.PauseID
+			approve := func() graph.ResumeOption {
+				return graph.WithApproval(pause.PauseID, "ship", &graph.ApprovalResponse{Decision: graph.ApprovalApproved, User: "first"})
+			}
+			effects := 0
+			if phase == "after" {
+				_, err = graph.Collect(build(open()).Resume(ctx, id, approve()))
+				require.ErrorAs(t, err, &pause)
+				require.False(t, pause.Before)
+				effects = 1
+			}
+
+			queue, err := open().ListPendingApprovals(ctx)
+			require.NoError(t, err)
+			require.Len(t, queue, 1)
+			prior := queue[0]
+			require.Equal(t, pause.PauseID, prior.PauseID)
+			require.NoError(t, build(open()).Reject(ctx, id, pause.PauseID, reviewer))
+
+			s := open()
+			g := build(s)
+			require.ErrorIs(t, g.Reject(ctx, id, pause.PauseID, reviewer), graph.ErrStaleApproval)
+			_, err = graph.Collect(g.Resume(ctx, id, approve()))
+			require.ErrorIs(t, err, graph.ErrStaleApproval)
+			_, err = graph.Collect(g.Resume(ctx, id))
+			require.ErrorIs(t, err, graph.ErrApprovalRejected)
+			_, err = graph.Collect(g.Continue(ctx, id, prior.Superstep, map[string]any{graph.MessagesKeyName: []message.Message{}}))
+			require.ErrorIs(t, err, graph.ErrInvalidContinuation)
+			require.Equal(t, effects, calls)
+
+			head, err := s.Load(ctx, id)
+			require.NoError(t, err)
+			require.NotNil(t, head)
+			require.NotNil(t, head.Stop)
+			require.Equal(t, checkpoint.StopDenied, head.Stop.Kind)
+			require.Equal(t, phase, head.Stop.Phase)
+			require.Equal(t, pause.PauseID, head.Stop.PauseID)
+			require.Equal(t, prior.PausedNodes, head.Stop.Nodes)
+			require.Equal(t, prior.Superstep, head.Superstep)
+			require.Equal(t, prior.Turn, head.Turn)
+			require.Equal(t, prior.State, head.State)
+			require.Equal(t, prior.CompletedNodes, head.CompletedNodes)
+			require.True(t, head.Committed)
+			require.False(t, head.Finished)
+			require.False(t, head.HasPendingApprovals())
+			require.Empty(t, head.NextNodes)
+			queue, err = s.ListPendingApprovals(ctx)
+			require.NoError(t, err)
+			require.Empty(t, queue)
+			history, err := s.GetApprovalHistory(ctx, id)
+			require.NoError(t, err)
+			require.Len(t, history, effects+1)
+			if effects == 1 {
+				require.Equal(t, before, history[0].PauseID)
+				require.Equal(t, "approved", history[0].Decision)
+			}
+			deny := history[effects]
+			require.Equal(t, reviewer, deny.User)
+			require.Equal(t, "denied", deny.Decision)
+			require.Equal(t, pause.PauseID, deny.PauseID)
+			require.Equal(t, phase, deny.Phase)
+			require.Equal(t, prior.PausedNodes, deny.Nodes)
+			require.Empty(t, deny.NodeName)
+			require.False(t, deny.Timestamp.IsZero())
+			require.NoError(t, s.Delete(ctx, id))
+		})
+	}
+}
+
 func storageContract(t *testing.T, open openStore) {
 	ctx := t.Context()
 	s := open()

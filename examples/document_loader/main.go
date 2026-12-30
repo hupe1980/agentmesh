@@ -1,148 +1,108 @@
+// Command document_loader reopens an indexed revision and highlights a clause.
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 
+	"github.com/hupe1980/agentmesh/agent"
+	"github.com/hupe1980/agentmesh/embedding"
 	"github.com/hupe1980/agentmesh/loader"
+	"github.com/hupe1980/agentmesh/retrieval"
 	"github.com/hupe1980/agentmesh/testutil"
 	"github.com/hupe1980/agentmesh/vectorstore"
-	"github.com/hupe1980/agentmesh/vectorstore/memory"
+	"github.com/hupe1980/agentmesh/vectorstore/vecgo"
 )
 
 func main() {
-	ctx := context.Background()
-
-	// Create a mock embedder (replace with real embedder in production)
-	embedder := testutil.NewMockEmbedder(64)
-
-	// Create an in-memory vector store with embedding support
-	store := vectorstore.NewEmbeddingStore(memory.New(), embedder)
-
-	// Example 1: Load from a string
-	fmt.Println("=== Loading from string ===")
-	stringLoader := loader.NewStringLoader(
-		"AgentMesh is a powerful framework for building AI agents. "+
-			"It provides tools for memory, retrieval, and orchestration.",
-		loader.WithStringSource("inline"),
-	)
-
-	docs, err := stringLoader.Load(ctx)
+	dir, err := os.MkdirTemp("", "agentmesh-revision-")
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("Loaded %d document(s) from string\n", len(docs))
-
-	// Example 2: Load from a reader
-	fmt.Println("\n=== Loading from reader ===")
-	readerContent := `This is content loaded from a reader.
-It can be any io.Reader source like files, network, etc.
-Very flexible for various use cases.`
-	readerLoader := loader.NewReaderLoader(
-		strings.NewReader(readerContent),
-		loader.WithReaderSource("reader-example"),
-	)
-
-	docs, err = readerLoader.Load(ctx)
-	if err != nil {
+	err = run(context.Background(), dir)
+	if err = errors.Join(err, os.RemoveAll(dir)); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("Loaded %d document(s) from reader\n", len(docs))
+}
 
-	// Example 3: Text splitting
-	fmt.Println("\n=== Text splitting ===")
-	longContent := `# Introduction
-
-AgentMesh is a framework for building AI agents in Go.
-
-## Features
-
-AgentMesh provides many powerful features:
-
-1. Memory Management - Store and recall conversation history
-2. Tool Integration - Connect to external APIs and services
-3. Graph-Based Workflows - Build complex agent pipelines
-
-## Getting Started
-
-To get started with AgentMesh, first install it:
-
-go get github.com/hupe1980/agentmesh
-
-Then create your first agent!`
-
-	splitter := loader.NewRecursiveCharacterSplitter(200, 20,
-		loader.WithSeparators([]string{"\n\n", "\n", ". ", " "}),
-	)
-
-	doc := loader.Document{Content: longContent, Source: "readme"}
-	chunks, err := splitter.Split(doc)
+func run(ctx context.Context, dir string) error {
+	const intro = "Shoe orders · Bring your original receipt for exchanges.\n"
+	const clause = "Hats · By mail within 14 days. In store within 30 days."
+	docs, err := loader.NewReaderLoader(strings.NewReader(intro + clause)).Load(ctx)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	fmt.Printf("Split into %d chunk(s)\n", len(chunks))
-	for i, chunk := range chunks {
-		preview := chunk.Content
-		if len(preview) > 50 {
-			preview = preview[:50] + "..."
+	rev := loader.Revision{ID: "R2", Text: docs[0].Content}
+	embed := embedding.NewSimpleEmbedder(32)
+	opts := loader.IndexOptions{Namespace: "staging_1", ChunkBytes: 64, BatchSize: 16}
+	store, err := vecgo.Open(ctx, dir, embed.Dimensions())
+	if err != nil {
+		return err
+	}
+	parts, err := loader.IndexRevision(ctx, vectorstore.NewEmbeddingStore(store, embed), rev, opts)
+	if err = errors.Join(err, store.Close()); err != nil {
+		return err
+	}
+
+	store, err = vecgo.Open(ctx, dir, embed.Dimensions())
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	rows, err := store.ScanNamespace(ctx, opts.Namespace)
+	if err != nil {
+		return err
+	}
+	manifest, err := verify(rev.Text, parts, rows)
+	if err != nil {
+		return err
+	}
+
+	// Only this local reader can access the new scope. The deterministic
+	// test embedder uses the exact second passage as the search query.
+	active := retrieval.NewVectorStoreRetriever(store, embed, retrieval.WithNamespace(opts.Namespace), retrieval.WithK(1))
+	model := testutil.NewModelBuilder().WithResponse(`[{"source":1,"quote":"By mail within 14 days."}]`).Build()
+	quotes, err := agent.FindQuotes(ctx, model, active, clause)
+	if err != nil {
+		return err
+	}
+	for _, q := range quotes {
+		p, ok := manifest[q.Source.ID]
+		if !ok || q.Start < 0 || q.Start >= q.End || q.End > p.End-p.Start {
+			return errors.New("unknown passage or range")
 		}
-		fmt.Printf("  Chunk %d: %q\n", i+1, preview)
+		start, end := p.Start+q.Start, p.Start+q.End
+		if rev.Text[start:end] != q.Text {
+			return errors.New("source changed")
+		}
+		fmt.Printf("%s [%d,%d) %q\n", rev.ID, start, end, rev.Text[start:end])
 	}
-
-	// Example 4: Full ingestion pipeline (using raw VectorStore, not EmbeddingStore)
-	fmt.Println("\n=== Full ingestion pipeline ===")
-
-	// Create a raw memory store for the pipeline
-	rawStore := memory.New()
-
-	// Create a loader that returns multiple documents
-	multiDocLoader := loader.Func(func(_ context.Context) ([]loader.Document, error) {
-		return []loader.Document{
-			{Content: "Document 1: Introduction to machine learning concepts.", Source: "ml-intro"},
-			{Content: "Document 2: Deep learning neural networks architecture.", Source: "deep-learning"},
-			{Content: "Document 3: Natural language processing fundamentals.", Source: "nlp-basics"},
-		}, nil
-	})
-
-	// Create a simple splitter (no actual splitting for short docs)
-	simpleSplitter := loader.NewRecursiveCharacterSplitter(1000, 100)
-
-	// Create the pipeline
-	pipeline := loader.NewPipeline(multiDocLoader, simpleSplitter, rawStore,
-		loader.WithPipelineBatchSize(10),
-		loader.WithPipelineProgress(func(processed, total int) {
-			fmt.Printf("  Progress: %d/%d\n", processed, total)
-		}),
-	)
-
-	// Run the pipeline
-	if err := pipeline.Run(ctx); err != nil {
-		log.Fatal(err)
+	if len(quotes) != 1 {
+		return errors.New("expected a single clause")
 	}
-	fmt.Println("Pipeline completed successfully!")
+	return nil
+}
 
-	// Example 5: Document with metadata
-	fmt.Println("\n=== Document with metadata ===")
-	doc = loader.NewDocument("Technical documentation content").
-		WithSource("docs/api.md").
-		WithMetadata("category", "documentation").
-		WithMetadata("version", "1.0")
-
-	fmt.Printf("Document: source=%s, metadata=%v\n", doc.Source, doc.Metadata)
-
-	// Example 6: Use EmbeddingStore for search
-	fmt.Println("\n=== Adding documents via EmbeddingStore ===")
-	texts := []string{
-		"How to build AI agents",
-		"Memory management best practices",
-		"Graph-based workflow design",
+// Check the entire new namespace against the host's immutable source.
+func verify(text string, parts []loader.Passage, docs []vectorstore.Document) (map[string]loader.Passage, error) {
+	if len(parts) == 0 || len(parts) != len(docs) {
+		return nil, errors.New("incomplete revision")
 	}
-	if err := store.AddTexts(ctx, texts, nil); err != nil {
-		log.Fatal(err)
+	indexed := make(map[string]string, len(docs))
+	for _, d := range docs {
+		indexed[d.ID] = d.Content
 	}
-	fmt.Printf("Added %d texts to EmbeddingStore\n", len(texts))
-
-	fmt.Println("\n=== Demo complete ===")
+	manifest := make(map[string]loader.Passage, len(parts))
+	for _, p := range parts {
+		if p.Start < 0 || p.Start >= p.End || p.End > len(text) || indexed[p.ID] != text[p.Start:p.End] {
+			return nil, errors.New("stale or missing passage")
+		}
+		delete(indexed, p.ID)
+		manifest[p.ID] = p
+	}
+	return manifest, nil
 }

@@ -2,6 +2,8 @@ package vectorstore
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +22,23 @@ func NewEmbeddingStore(store VectorStore, embedder embedding.Embedder) *Embeddin
 	return &EmbeddingStore{store: store, embedder: embedder}
 }
 
+func (es *EmbeddingStore) batch(ctx context.Context, texts []string) ([][]float32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	vectors, err := es.embedder.EmbedBatch(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(vectors) != len(texts) {
+		return nil, fmt.Errorf("vectorstore: expected %d embeddings, got %d", len(texts), len(vectors))
+	}
+	return vectors, nil
+}
+
 // AddTexts embeds and stores text documents.
 // If metadata slice is shorter than texts, remaining documents get nil metadata.
 func (es *EmbeddingStore) AddTexts(ctx context.Context, texts []string, metadata []Metadata, opts ...func(*AddOptions)) error {
@@ -27,7 +46,7 @@ func (es *EmbeddingStore) AddTexts(ctx context.Context, texts []string, metadata
 		return nil
 	}
 
-	embeddings, err := es.embedder.EmbedBatch(ctx, texts)
+	embeddings, err := es.batch(ctx, texts)
 	if err != nil {
 		return err
 	}
@@ -53,11 +72,14 @@ func (es *EmbeddingStore) AddTexts(ctx context.Context, texts []string, metadata
 }
 
 // AddDocuments adds pre-structured documents, generating embeddings from their content.
-// Documents with existing embeddings are added as-is.
+// Existing embeddings are preserved. Generated IDs, vectors and timestamps
+// are applied to a private copy of the input slice.
 func (es *EmbeddingStore) AddDocuments(ctx context.Context, docs []Document, opts ...func(*AddOptions)) error {
 	if len(docs) == 0 {
 		return nil
 	}
+
+	docs = slices.Clone(docs)
 
 	// Collect documents that need embeddings
 	var needEmbedding []int
@@ -71,7 +93,7 @@ func (es *EmbeddingStore) AddDocuments(ctx context.Context, docs []Document, opt
 
 	// Generate embeddings for documents that need them
 	if len(texts) > 0 {
-		embeddings, err := es.embedder.EmbedBatch(ctx, texts)
+		embeddings, err := es.batch(ctx, texts)
 		if err != nil {
 			return err
 		}

@@ -160,7 +160,8 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	runs := s.eventStore.GetRuns()
+	// Polling the sidebar must not copy or send every run's event payloads.
+	runs := s.eventStore.runsSnapshot(false)
 
 	writeJSON(w, map[string]any{
 		"runs": runs,
@@ -624,10 +625,10 @@ func (s *Server) handleRunState(w http.ResponseWriter, r *http.Request, runID st
 			response["graph_state"] = snapshot
 		}
 
-		// If no live state, try to get from checkpoints
+		// An inactive run may be awaiting a decision or permanently stopped.
 		if !hasController && !hasTracker {
-			response[fieldState] = StatusCompleted
-			response["message"] = "Run completed, state available via checkpoints"
+			response[fieldState] = run.Status
+			response["message"] = "No live execution. Check the latest saved checkpoint."
 		}
 
 		writeJSON(w, response)
@@ -676,6 +677,20 @@ func (s *Server) handleRunGraphSnapshot(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, snapshot)
 }
 
+func validSuite(suite *TestSuite) bool {
+	if strings.TrimSpace(suite.ID) == "" || suite.ID == "." || suite.ID == ".." || sanitizeName(suite.ID) != suite.ID || suite.GraphID == "" || len(suite.Tests) == 0 {
+		return false
+	}
+	seen := make(map[string]bool, len(suite.Tests))
+	for _, tc := range suite.Tests {
+		if strings.TrimSpace(tc.Name) == "" || seen[tc.Name] || sanitizeName(tc.Name) != tc.Name || tc.Timeout < 0 {
+			return false
+		}
+		seen[tc.Name] = true
+	}
+	return true
+}
+
 // handleTests handles GET /api/tests (list suites) and POST /api/tests (create suite)
 func (s *Server) handleTests(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
@@ -700,7 +715,16 @@ func (s *Server) handleTests(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if !validSuite(&suite) {
+			http.Error(w, "Invalid suite", http.StatusBadRequest)
+			return
+		}
 		s.mu.Lock()
+		if _, exists := s.testSuites[suite.ID]; exists {
+			s.mu.Unlock()
+			http.Error(w, "Suite already exists", http.StatusConflict)
+			return
+		}
 		s.testSuites[suite.ID] = &suite
 		s.mu.Unlock()
 
@@ -718,7 +742,7 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(path, "/")
 	suiteID := parts[0]
 
-	if suiteID == "" {
+	if suiteID == "" || len(parts) > 2 {
 		http.Error(w, "Suite ID required", http.StatusBadRequest)
 		return
 	}
@@ -760,6 +784,10 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 		}
 
 		suite.ID = suiteID
+		if !validSuite(&suite) {
+			http.Error(w, "Invalid suite", http.StatusBadRequest)
+			return
+		}
 		s.mu.Lock()
 		s.testSuites[suiteID] = &suite
 		s.mu.Unlock()
@@ -847,7 +875,7 @@ func (s *Server) handleTestHistory(w http.ResponseWriter, r *http.Request, suite
 }
 
 // handleTestCompare handles POST /api/tests/:id/compare
-func (s *Server) handleTestCompare(w http.ResponseWriter, r *http.Request, _ string) {
+func (s *Server) handleTestCompare(w http.ResponseWriter, r *http.Request, suiteID string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -866,7 +894,7 @@ func (s *Server) handleTestCompare(w http.ResponseWriter, r *http.Request, _ str
 	compareRun, compareExists := s.testRuns[req.CompareRunID]
 	s.mu.RUnlock()
 
-	if !baseExists || !compareExists {
+	if !baseExists || !compareExists || baseRun.SuiteID != suiteID || compareRun.SuiteID != suiteID {
 		http.Error(w, "Test run not found", http.StatusNotFound)
 		return
 	}
@@ -1026,17 +1054,11 @@ func (s *Server) handleRunAnalytics(w http.ResponseWriter, r *http.Request) {
 	}
 	runID := parts[0]
 
-	// Try to get cached analytics first
-	analytics := s.analyticsCollector.GetRunAnalytics(runID)
-
-	// If not cached, collect it
-	if analytics == nil {
-		var err error
-		analytics, err = s.analyticsCollector.CollectRunAnalytics(runID)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Failed to collect analytics: %v", err), http.StatusInternalServerError)
-			return
-		}
+	// A paused run can change status between requests, even at the same step.
+	analytics, err := s.analyticsCollector.CollectRunAnalytics(runID)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to collect analytics: %v", err), http.StatusInternalServerError)
+		return
 	}
 
 	if analytics == nil {

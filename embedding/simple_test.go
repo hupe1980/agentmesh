@@ -145,3 +145,21 @@ func TestNormalizeSimple(t *testing.T) {
 		assert.Equal(t, vec, normalized)
 	})
 }
+
+func TestSimpleEmbedderSeparation(t *testing.T) {
+	e := NewSimpleEmbedder(512)
+	a, err := e.Embed(t.Context(), "one")
+	require.NoError(t, err)
+	b, err := e.Embed(t.Context(), "two")
+	require.NoError(t, err)
+	dot := float32(0)
+	for i := range a {
+		dot += a[i] * b[i]
+	}
+	require.Less(t, dot, float32(.95))
+	require.NotEqual(t, a[:256], a[256:])
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = e.Embed(ctx, "one")
+	require.ErrorIs(t, err, context.Canceled)
+}

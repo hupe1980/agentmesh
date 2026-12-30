@@ -31,7 +31,18 @@ to test decoding, then pass the tool to `agent.WithTools(count)`.
 The Go function owns business validation. Obtain user identity from trusted
 host context and verify the requested action before touching external state.
 
+## Select tools for one task
+
+A tracking request might need both order lookup and parcel tracking. The [tool bundle example](https://github.com/hupe1980/agentmesh/tree/v0.3.0/examples/tool_bundles/) chooses one complete group from an authorized catalog before building the agent. Ties prompt for a task. Missing permissions remove a group. Check the current permission again inside the operation.
+
+Run `go run github.com/hupe1980/agentmesh/examples/tool_bundles@v0.3.0`. The example measures JSON bytes. Token counts depend on the model.
+
 ## Dispatch a batch
+
+ReAct and supervisor agents accept up to 32 calls and 64 KiB per batch by
+default. [Set batch limits](@/docs/agents.md#bound-a-tool-batch) separately
+from execution concurrency. When using an executor directly, check the batch
+size and permissions in your application first.
 
 Use `tool.Registry` to catch duplicate names and missing definitions.
 Give every call a distinct, nonblank ID. Use `{}` for an empty argument
@@ -49,7 +60,7 @@ results, batchErr := executor.Execute(ctx, []tool.Call{
     {ID: "boxes-2", Name: "count", Arguments: `{"boxes":2}`},
 })
 for _, result := range results {
-    fmt.Println(result.ToolCallID, result.Result, result.Error)
+    fmt.Println(result.ToolName, result.Error == nil)
 }
 return batchErr
 ```
@@ -63,6 +74,25 @@ can run during validation and must have no side effects.
 Use `tool.NewSequentialExecutor(registry)` when operations depend on one
 another. Parallel execution suits independent work. Set a limit explicitly
 to bound the number of active calls. Results stay in request order.
+
+## Choose what the model sees
+
+Return a plain UTF-8 string or a small public value such as
+``struct { Order string `json:"order"` }``. Agent tool nodes use Go JSON
+encoding for other values. Unexported fields and fields tagged `json:"-"`
+stay out of ordinary struct encoding. Custom marshalers control their own
+output. Keep credentials and internal diagnostics out of every public field.
+
+The default group budget counts 65,536 bytes across result bodies, excluding
+call IDs, message framing and request arguments. Set `agent.WithNodeToolResultLimit`
+on a direct tool node. The limit applies after serialization. Bound upstream
+reads and allocations separately. An encoding error or overflow prevents
+the entire group from reaching the model.
+
+Direct tool calls and standalone executors keep typed results. Agent tool
+middleware receives serialized success bodies and must preserve receipts.
+Continued failures send the fixed text `Tool failed.` to the model. Protect
+the original errors visible to application code.
 
 ## Handle interrupted work
 
@@ -88,9 +118,24 @@ unchanged in one invocation. A cache hit, split batch or automatic replay
 cannot satisfy the review. The host still controls authorization and any
 side effects performed by middleware itself.
 
+A reviewed batch consumes approval before the first send. On
+`graph.ErrReconciliationRequired`, [check the receiver](@/docs/checkpointing.md#resolve-a-stopped-batch).
+Check `tool.ErrOutcomeUnknown` before `tool.ErrSkipped` when inspecting wrapped
+errors. An invoked tool can return an error that itself wraps the skipped marker.
+
+## Run a fixed Docker command
+
+Give `docker.NewTool` a trusted image and an explicit list such as
+`docker.WithAllowedCommands([]string{"echo", "ready"})`. A call must
+match the complete array `{"command":["echo","ready"]}`. The image
+controls how its entrypoint handles these arguments. Review both together.
+Keep the daemon and mounts under application control. Use `docker.Runner`
+for commands constructed entirely by the host.
+[Try the local example](https://github.com/hupe1980/agentmesh/tree/v0.3.0/examples/docker_tool).
+
 ## Connect another runtime
 
-- [MCP tools](https://github.com/hupe1980/agentmesh/tree/v0.2.0/examples/mcp_tools/) discover functions on an external server.
+- [MCP tools](https://github.com/hupe1980/agentmesh/tree/v0.3.0/examples/mcp_tools/) discover functions on an external server.
   Only the host should choose the executable, environment and credentials.
   `mcp.WithHeaders` establishes one authority for discovery and execution.
   Create a separate toolset for each tenant. A server-declared tool failure

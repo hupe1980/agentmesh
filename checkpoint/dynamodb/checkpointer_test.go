@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -569,4 +570,18 @@ func TestPartialDeletePreservesHead(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, queue)
 	require.NoError(t, NewCheckpointer(mock).Delete(ctx, "job"))
+}
+
+func TestItemBudget(t *testing.T) {
+	c := NewCheckpointer(newMockClient())
+	cp := &checkpoint.Checkpoint{RunID: "é", Committed: true, State: map[string]any{"key": ""}}
+	data, err := json.Marshal(cp)
+	require.NoError(t, err)
+	n := 400*1024 - len(data) - len("run_idsupersteppayloadpending") - len(cp.RunID) - 11 - 1
+	cp.State["key"] = strings.Repeat("a", n)
+	require.NoError(t, c.CheckSize(t.Context(), cp))
+	require.NoError(t, c.Save(t.Context(), cp))
+	cp.State["key"] = strings.Repeat("a", n+1)
+	require.ErrorIs(t, c.CheckSize(t.Context(), cp), checkpoint.ErrTooLarge)
+	require.ErrorIs(t, c.Save(t.Context(), cp), checkpoint.ErrTooLarge)
 }

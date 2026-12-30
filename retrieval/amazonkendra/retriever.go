@@ -105,6 +105,7 @@ func parseRetrievalResultItem(item types.RetrieveResultItem) retrieval.Document 
 	}
 
 	return retrieval.Document{
+		ID:          aws.ToString(item.DocumentId),
 		PageContent: content,
 		Score:       score,
 		Metadata: map[string]any{

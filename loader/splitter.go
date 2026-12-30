@@ -1,7 +1,9 @@
 package loader
 
 import (
+	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -15,232 +17,94 @@ type Splitter interface {
 	SplitDocuments(docs []Document) ([]Document, error)
 }
 
-// RecursiveCharacterSplitter splits text by recursively trying different separators.
-// It attempts to keep semantically related text together by trying separators
-// in order of decreasing granularity (paragraphs → lines → words → characters).
-type RecursiveCharacterSplitter struct {
-	// ChunkSize is the maximum size of each chunk in characters.
-	ChunkSize int
-
-	// ChunkOverlap is the number of characters to overlap between chunks.
-	ChunkOverlap int
-
-	// Separators are tried in order until the text is small enough.
-	Separators []string
-
-	// LengthFunc calculates the length of a string (default: utf8.RuneCountInString).
-	LengthFunc func(string) int
-
-	// KeepSeparator determines whether to keep the separator in the chunks.
-	KeepSeparator bool
+// CharacterSplitter takes exact UTF-8 slices. ChunkSize includes overlap,
+// measured in runes. Prefer paragraph, line and word boundaries in that order.
+type CharacterSplitter struct {
+	ChunkSize, ChunkOverlap int
+	Separators              []string
 }
 
-// NewRecursiveCharacterSplitter creates a splitter with sensible defaults.
-func NewRecursiveCharacterSplitter(chunkSize, chunkOverlap int, opts ...SplitterOption) *RecursiveCharacterSplitter {
-	s := &RecursiveCharacterSplitter{
-		ChunkSize:    chunkSize,
-		ChunkOverlap: chunkOverlap,
-		Separators:   []string{"\n\n", "\n", " ", ""},
-		LengthFunc:   utf8.RuneCountInString,
-	}
+// SplitterOption customizes the boundary preferences.
+type SplitterOption func(*CharacterSplitter)
+
+// NewCharacterSplitter splits text into at most size runes per chunk.
+// The overlap must be nonnegative and strictly smaller than size.
+func NewCharacterSplitter(size, overlap int, opts ...SplitterOption) *CharacterSplitter {
+	s := &CharacterSplitter{size, overlap, []string{"\n\n", "\n", " "}}
 	for _, opt := range opts {
 		opt(s)
 	}
 	return s
 }
 
-// SplitterOption configures a RecursiveCharacterSplitter.
-type SplitterOption func(*RecursiveCharacterSplitter)
-
-// WithSeparators sets custom separators.
+// WithSeparators prefers earlier entries. Separators stay in the text.
+// Pass nil to use fixed rune windows.
 func WithSeparators(separators []string) SplitterOption {
-	return func(s *RecursiveCharacterSplitter) {
-		s.Separators = separators
-	}
+	return func(s *CharacterSplitter) { s.Separators = slices.Clone(separators) }
 }
 
-// WithLengthFunc sets a custom length function.
-func WithLengthFunc(f func(string) int) SplitterOption {
-	return func(s *RecursiveCharacterSplitter) {
-		s.LengthFunc = f
+func validWindow(size, overlap int) bool { return size > 0 && overlap >= 0 && overlap < size }
+
+// Split returns nonblank chunks without reconstructing the source text.
+func (s *CharacterSplitter) Split(doc Document) ([]Document, error) {
+	if !validWindow(s.ChunkSize, s.ChunkOverlap) || !utf8.ValidString(doc.Content) {
+		return nil, errors.New("loader: invalid character window or text")
 	}
-}
-
-// WithKeepSeparator configures whether to keep separators in output.
-func WithKeepSeparator(keep bool) SplitterOption {
-	return func(s *RecursiveCharacterSplitter) {
-		s.KeepSeparator = keep
-	}
-}
-
-// Split splits a single document into chunks.
-func (s *RecursiveCharacterSplitter) Split(doc Document) ([]Document, error) {
-	chunks := s.splitText(doc.Content, s.Separators)
-
-	docs := make([]Document, 0, len(chunks))
-	for i, chunk := range chunks {
-		if strings.TrimSpace(chunk) == "" {
-			continue
+	for _, sep := range s.Separators {
+		if !utf8.ValidString(sep) {
+			return nil, errors.New("loader: invalid separator")
 		}
-
-		meta := make(map[string]any, len(doc.Metadata)+2)
-		maps.Copy(meta, doc.Metadata)
-		meta["chunk_index"] = i
-		meta["chunk_count"] = len(chunks)
-
-		docs = append(docs, Document{
-			Content:  chunk,
-			Metadata: meta,
-			Source:   doc.Source,
-		})
 	}
-
+	var docs []Document
+	for text := doc.Content; text != ""; {
+		end := s.boundary(text)
+		chunk := text[:end]
+		if strings.TrimSpace(chunk) != "" {
+			part := doc.WithMetadata("chunk_index", int64(len(docs)))
+			part.Content = chunk
+			docs = append(docs, part)
+		}
+		if end == len(text) {
+			break
+		}
+		for range s.ChunkOverlap {
+			_, width := utf8.DecodeLastRuneInString(text[:end])
+			end -= width
+		}
+		text = text[end:]
+	}
+	for _, part := range docs {
+		part.Metadata["chunk_count"] = int64(len(docs))
+	}
 	return docs, nil
 }
 
-// SplitDocuments splits multiple documents.
-func (s *RecursiveCharacterSplitter) SplitDocuments(docs []Document) ([]Document, error) {
-	var result []Document
-	for _, doc := range docs {
-		chunks, err := s.Split(doc)
-		if err != nil {
-			return nil, err
+// Only take a soft break when it leaves new text after removing overlap.
+func (s *CharacterSplitter) boundary(text string) int {
+	count, minimum := 0, 0
+	for i := range text {
+		if count == max(s.ChunkOverlap, s.ChunkSize/2) {
+			minimum = i
 		}
-		result = append(result, chunks...)
-	}
-	return result, nil
-}
-
-// splitText recursively splits text using the given separators.
-func (s *RecursiveCharacterSplitter) splitText(text string, separators []string) []string {
-	if len(separators) == 0 {
-		return []string{text}
-	}
-
-	separator := separators[0]
-	newSeparators := separators[1:]
-
-	splits := s.performSplit(text, separator)
-	goodSplits := s.processSplits(splits, separator, newSeparators)
-
-	return s.mergeWithOverlap(goodSplits)
-}
-
-// performSplit splits text by the given separator.
-func (s *RecursiveCharacterSplitter) performSplit(text, separator string) []string {
-	if separator == "" {
-		return s.splitByRune(text)
-	}
-	return strings.Split(text, separator)
-}
-
-// processSplits processes splits and accumulates chunks.
-func (s *RecursiveCharacterSplitter) processSplits(splits []string, separator string, newSeparators []string) []string {
-	var goodSplits []string
-	var currentDoc strings.Builder
-
-	for i, split := range splits {
-		piece := s.preparePiece(split, separator, i)
-
-		if s.LengthFunc(piece) < s.ChunkSize {
-			goodSplits, currentDoc = s.handleSmallPiece(piece, separator, goodSplits, currentDoc)
-		} else {
-			goodSplits, currentDoc = s.handleLargePiece(piece, newSeparators, goodSplits, currentDoc)
+		if count == s.ChunkSize {
+			for _, sep := range s.Separators {
+				if sep == "" {
+					break
+				}
+				if last := strings.LastIndex(text[:i], sep); last >= 0 && last+len(sep) > minimum {
+					return last + len(sep)
+				}
+			}
+			return i
 		}
+		count++
 	}
-
-	if currentDoc.Len() > 0 {
-		goodSplits = append(goodSplits, currentDoc.String())
-	}
-
-	return goodSplits
+	return len(text)
 }
 
-// preparePiece prepares a piece with separator if needed.
-func (s *RecursiveCharacterSplitter) preparePiece(split, separator string, index int) string {
-	if s.KeepSeparator && separator != "" && index > 0 {
-		return separator + split
-	}
-	return split
-}
-
-// handleSmallPiece handles a piece that fits within chunk size.
-func (s *RecursiveCharacterSplitter) handleSmallPiece(piece, separator string, goodSplits []string, currentDoc strings.Builder) ([]string, strings.Builder) {
-	if currentDoc.Len() > 0 {
-		combined := s.buildCombined(currentDoc.String(), piece, separator)
-		if s.LengthFunc(combined) > s.ChunkSize {
-			goodSplits = append(goodSplits, currentDoc.String())
-			currentDoc.Reset()
-		}
-	}
-
-	if currentDoc.Len() > 0 && separator != "" && !s.KeepSeparator {
-		currentDoc.WriteString(separator)
-	}
-	currentDoc.WriteString(piece)
-
-	return goodSplits, currentDoc
-}
-
-// buildCombined builds the combined string for size checking.
-func (s *RecursiveCharacterSplitter) buildCombined(current, piece, separator string) string {
-	if !s.KeepSeparator && separator != "" {
-		return current + separator + piece
-	}
-	return current + piece
-}
-
-// handleLargePiece handles a piece that exceeds chunk size.
-func (s *RecursiveCharacterSplitter) handleLargePiece(piece string, newSeparators []string, goodSplits []string, currentDoc strings.Builder) ([]string, strings.Builder) {
-	if currentDoc.Len() > 0 {
-		goodSplits = append(goodSplits, currentDoc.String())
-		currentDoc.Reset()
-	}
-
-	if len(newSeparators) > 0 {
-		subSplits := s.splitText(piece, newSeparators)
-		goodSplits = append(goodSplits, subSplits...)
-	} else {
-		goodSplits = append(goodSplits, piece)
-	}
-
-	return goodSplits, currentDoc
-}
-
-// splitByRune splits text into individual runes.
-func (s *RecursiveCharacterSplitter) splitByRune(text string) []string {
-	runes := []rune(text)
-	result := make([]string, len(runes))
-	for i, r := range runes {
-		result[i] = string(r)
-	}
-	return result
-}
-
-// mergeWithOverlap merges chunks with the specified overlap.
-func (s *RecursiveCharacterSplitter) mergeWithOverlap(chunks []string) []string {
-	if len(chunks) <= 1 || s.ChunkOverlap <= 0 {
-		return chunks
-	}
-
-	result := make([]string, 0, len(chunks))
-	for i, chunk := range chunks {
-		if i == 0 {
-			result = append(result, chunk)
-			continue
-		}
-
-		// Get overlap from previous chunk
-		prev := chunks[i-1]
-		prevRunes := []rune(prev)
-		overlapStart := max(len(prevRunes)-s.ChunkOverlap, 0)
-		overlap := string(prevRunes[overlapStart:])
-
-		// Prepend overlap to current chunk
-		result = append(result, overlap+chunk)
-	}
-
-	return result
+// SplitDocuments splits each source independently.
+func (s *CharacterSplitter) SplitDocuments(docs []Document) ([]Document, error) {
+	return splitDocuments(s, docs)
 }
 
 // TokenSplitter splits text by token count.
@@ -274,24 +138,32 @@ func NewTokenSplitter(chunkSize, chunkOverlap int) *TokenSplitter {
 
 // Split splits a document by token count.
 func (s *TokenSplitter) Split(doc Document) ([]Document, error) {
+	if !validWindow(s.ChunkSize, s.ChunkOverlap) || s.TokenizerFunc == nil || s.DetokenizerFunc == nil {
+		return nil, errors.New("loader: invalid token window or tokenizer")
+	}
 	tokens := s.TokenizerFunc(doc.Content)
 
 	var docs []Document
 	chunkIndex := 0
 
-	for i := 0; i < len(tokens); i += s.ChunkSize - s.ChunkOverlap {
-		end := min(i+s.ChunkSize, len(tokens))
+	for i := 0; i < len(tokens); {
+		start := i
+		end := i + min(s.ChunkSize, len(tokens)-i)
+		i = end - s.ChunkOverlap
+		if end == len(tokens) {
+			i = end
+		}
 
-		chunk := s.DetokenizerFunc(tokens[i:end])
+		chunk := s.DetokenizerFunc(tokens[start:end])
 		if strings.TrimSpace(chunk) == "" {
 			continue
 		}
 
 		meta := make(map[string]any, len(doc.Metadata)+3)
 		maps.Copy(meta, doc.Metadata)
-		meta["chunk_index"] = chunkIndex
-		meta["start_token"] = i
-		meta["end_token"] = end
+		meta["chunk_index"] = int64(chunkIndex)
+		meta["start_token"] = int64(start)
+		meta["end_token"] = int64(end)
 
 		docs = append(docs, Document{
 			Content:  chunk,
@@ -299,10 +171,6 @@ func (s *TokenSplitter) Split(doc Document) ([]Document, error) {
 			Source:   doc.Source,
 		})
 		chunkIndex++
-
-		if end >= len(tokens) {
-			break
-		}
 	}
 
 	return docs, nil
@@ -310,6 +178,10 @@ func (s *TokenSplitter) Split(doc Document) ([]Document, error) {
 
 // SplitDocuments splits multiple documents.
 func (s *TokenSplitter) SplitDocuments(docs []Document) ([]Document, error) {
+	return splitDocuments(s, docs)
+}
+
+func splitDocuments(s Splitter, docs []Document) ([]Document, error) {
 	var result []Document
 	for _, doc := range docs {
 		chunks, err := s.Split(doc)

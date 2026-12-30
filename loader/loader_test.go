@@ -142,3 +142,30 @@ func TestDocumentMethods(t *testing.T) {
 	doc = doc.WithSource("source")
 	require.Equal(t, "source", doc.Source)
 }
+
+func TestDirectoryLoaderRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "one.txt")
+	require.NoError(t, os.WriteFile(path, []byte("file"), 0600))
+	if err := os.Symlink(path, filepath.Join(dir, "alias.txt")); err != nil {
+		t.Skip(err)
+	}
+	docs, err := NewDirectoryLoader(dir + string(filepath.Separator)).Load(t.Context())
+	require.NoError(t, err)
+	require.Len(t, docs, 1)
+	require.Equal(t, "one.txt", docs[0].Metadata["relative_path"])
+}
+
+func TestLoaderCancellationAndCopies(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	meta := map[string]any{"first": 1}
+	for _, l := range []Loader{NewStringLoader("text", WithStringMetadata(meta)), NewReaderLoader(strings.NewReader("text"), WithReaderMetadata(meta))} {
+		_, err := l.Load(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+		docs, err := l.Load(t.Context())
+		require.NoError(t, err)
+		docs[0].Metadata["first"] = 2
+		require.Equal(t, 1, meta["first"])
+	}
+}

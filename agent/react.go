@@ -1,9 +1,12 @@
 package agent
 
 import (
+	"context"
+	"errors"
 	"fmt"
 
 	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/internal/review"
 	"github.com/hupe1980/agentmesh/internal/validate"
 	"github.com/hupe1980/agentmesh/model"
 	"github.com/hupe1980/agentmesh/schema"
@@ -36,7 +39,10 @@ func NewReAct(mdl model.Model, opts ...ReActOption) (*graph.Graph, error) {
 
 	modelNodeOpts := []ModelNodeOption{
 		WithModelName("react-model"),
-		func(c *ModelNodeConfig) { c.review = config.review },
+		func(c *ModelNodeConfig) {
+			c.review = config.review
+			c.batch = config.batch
+		},
 		WithModelToolset(combinedToolset),
 		WithModelStreaming(config.streaming),
 	}
@@ -64,6 +70,8 @@ func NewReAct(mdl model.Model, opts ...ReActOption) (*graph.Graph, error) {
 	toolFn, err := NewToolNodeFunc(
 		WithToolNodeToolset(combinedToolset),
 		func(c *ToolNodeConfig) {
+			c.batch = config.batch
+			c.resultLimit = config.resultLimit
 			if config.review != nil {
 				c.beforeExecute = config.review.verify
 			}
@@ -78,6 +86,9 @@ func NewReAct(mdl model.Model, opts ...ReActOption) (*graph.Graph, error) {
 }
 
 func (config *reActOptions) validate() error {
+	if config.batch.calls < 1 || config.batch.bytes < 1 {
+		return fmt.Errorf("agent: tool batch limits must both be positive")
+	}
 	if r := config.review; r != nil && (validate.NotNil(r.Store, "review store") != nil || r.Authorize == nil) {
 		return fmt.Errorf("agent: tool review requires a store and an authorization function")
 	}
@@ -166,19 +177,18 @@ func buildReActGraph(modelFn, toolFn graph.NodeFunc, config reActOptions) (*grap
 	// Build graph - MessagesKey is automatically included by graph.New
 	b := graph.New()
 	if r := config.review; r != nil {
-		b = graph.New(proposalKey).WithWorkflow(r.Workflow.Name, r.Workflow.Revision).WithCheckpointer(r.Store, "").InterruptBefore("tool")
+		b = graph.New(proposalKey).WithWorkflow(r.Workflow.Name, r.Workflow.Revision).WithCheckpointer(r.Store, "").InterruptBefore(toolNodeName).WithNodeMiddleware(requireReviewedDispatch)
 	}
 	b.WithExecutor(graph.NewPregelExecutor().WithMaxSteps(config.maxIterations))
-	b.Node("model", modelFn, "tool", graph.END)
-	b.Node("tool", toolFn, "model")
+	b.Node("model", modelFn, toolNodeName, graph.END)
+	b.Node(toolNodeName, toolFn, "model")
 	b.Start("model")
 
 	// Apply node middleware if provided
 	if len(config.nodeMiddleware) > 0 {
-		b.WithNodeMiddleware(config.nodeMiddleware...)
+		b.WithNodeMiddleware(config.checkProposal).WithNodeMiddleware(config.nodeMiddleware...)
 	}
 
-	// Apply run middleware if provided (wraps Run/Resume)
 	if len(config.runMiddleware) > 0 {
 		b.WithRunMiddleware(config.runMiddleware...)
 	}
@@ -196,17 +206,7 @@ type reActOptions struct {
 
 func defaultReActOptions() reActOptions {
 	return reActOptions{
-		commonOptions: commonOptions{
-			instructions:    nil,
-			maxIterations:   10,
-			outputSchema:    nil,
-			nodeMiddleware:  nil,
-			runMiddleware:   nil,
-			modelMiddleware: nil,
-			toolMiddleware:  nil,
-		},
-		tools:    nil,
-		toolsets: nil,
+		commonOptions: commonOptions{resultLimit: defaultResultLimit, batch: defaultToolBatchLimits(), maxIterations: 10},
 	}
 }
 
@@ -238,4 +238,16 @@ func WithToolset(ts tool.Toolset) ReActOption {
 	return reActOptionFunc(func(c *reActOptions) {
 		c.toolsets = append(c.toolsets, ts)
 	})
+}
+
+// A successful command supplied by node middleware cannot replace a checked
+// dispatch. Tool middleware has its own check at the executor boundary.
+func requireReviewedDispatch(next graph.NodeFunc) graph.NodeFunc {
+	return func(ctx context.Context, scope graph.Scope) (*graph.Command, error) {
+		cmd, err := next(ctx, scope)
+		if err == nil && scope.NodeName() == toolNodeName && !review.Completed(ctx) {
+			return graph.Fail(errors.New("agent: reviewed tool dispatch did not complete"))
+		}
+		return cmd, err
+	}
 }

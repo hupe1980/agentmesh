@@ -40,3 +40,17 @@ messages. A file attachment returns an error. For a local Ollama server, use
 Inspect `Response.Partial` before storing a reply. The final response may carry
 usage and finish information. Provider fields are optional. [Streaming](@/docs/streaming.md)
 explains how the model node forwards partial output to the graph consumer.
+
+### How do I detect an incomplete response?
+
+Treat streaming text as a preview. Discard it on failure. Built-in adapters
+require a completed provider response before forwarding tool calls. For
+example, OpenAI needs `tool_calls` and Anthropic needs `tool_use`. A valid
+JSON argument list alone cannot establish that the group is complete.
+Ollama and the LangChainGo bridge can accept missing reasons for text only.
+
+Use `errors.As` with `*model.IncompleteResponseError` to distinguish limits,
+filtering, incomplete data and unsupported endings. It also matches
+`model.ErrNoResponse`. Default retry middleware stops on this error.
+Adjust the request or ask for a new answer. Custom models must enforce
+their own provider's completion rules before yielding a final response.

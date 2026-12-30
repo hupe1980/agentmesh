@@ -10,14 +10,18 @@ example = "quickstart"
 ## Run offline
 
 ```sh
-go test ./examples/quickstart
+go test ./examples/quickstart ./examples/reviewed_tools
 go test ./graph -run 'TestParallelGuardHistory|TestLiveCommitMatchesReplay'
-go test ./integration_test -run 'Test(DurableContinuation|TurnLimitAfterRestart|StorageContract|ProcessRecovery|Shipment)'
+go test ./integration_test -run 'Test(DurableContinuation|TurnLimitAfterRestart|StorageContract|ProcessRecovery|Shipment|ReviewedShipment|ReviewClosure)'
+go test -race ./agent -run 'TestAnswerWithSources'
 ```
 
-The first test compares the executable example with both published copies.
+The quickstart test compares the executable example with both published copies.
 The graph tests count actions and compare live reduction with recovery.
-The restart test uses a temporary SQLite database and needs cgo.
+The restart tests use temporary SQLite databases and need cgo. `TestReviewedShipment`
+exits a worker between approval, dispatch and persistence. It compares attempts
+and receiver receipts after reopening. The source tests check passage order,
+cache isolation and cancellation.
 
 ## Compare checkpoint stores
 

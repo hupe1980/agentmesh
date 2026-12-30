@@ -3,6 +3,7 @@ package vecgo
 import (
 	"context"
 	"errors"
+	"iter"
 	"math"
 	"testing"
 
@@ -210,4 +211,138 @@ func TestInterruptedDelete(t *testing.T) {
 	hits, err = s.Search(ctx, []float32{1, 0}, vectorstore.SearchOptions{})
 	require.NoError(t, err)
 	require.Empty(t, hits)
+}
+
+func TestInterruptedClearNamespace(t *testing.T) {
+	for _, point := range []string{"before delete", "delete prefix", "before commit", "lost acknowledgment"} {
+		t.Run(point, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			s := testStore(t, dir)
+			require.NoError(t, s.Add(ctx, []vectorstore.Document{doc("a", "other")}))
+			require.NoError(t, s.Add(ctx, []vectorstore.Document{doc("a", "private"), doc("b", "private")}, func(o *vectorstore.AddOptions) { o.Namespace = "A" }))
+			s.db = interrupted{s.db, point}
+			require.ErrorIs(t, s.ClearNamespace(ctx, "A"), ErrRecoveryRequired)
+			for _, ns := range []string{"", "A"} {
+				out, err := s.ScanNamespace(ctx, ns)
+				require.ErrorIs(t, err, ErrRecoveryRequired)
+				require.Nil(t, out)
+				require.ErrorIs(t, s.ClearNamespace(ctx, ns), ErrRecoveryRequired)
+			}
+			require.NoError(t, s.Close())
+			s = testStore(t, dir)
+			require.NoError(t, s.ClearNamespace(ctx, "A"))
+			require.NoError(t, s.Close())
+			s = testStore(t, dir)
+			out, err := s.ScanNamespace(ctx, "")
+			require.NoError(t, err)
+			require.Len(t, out, 1)
+			require.Equal(t, "other", out[0].Content)
+			require.Nil(t, out[0].Embedding)
+			out, err = s.ScanNamespace(ctx, "A")
+			require.NoError(t, err)
+			require.Empty(t, out)
+		})
+	}
+}
+
+func TestScanNamespaceGuards(t *testing.T) {
+	ctx := t.Context()
+	s := testStore(t, t.TempDir())
+	require.NoError(t, s.Add(ctx, []vectorstore.Document{doc("a", "body")}))
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err := s.ScanNamespace(cancelled, "")
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, s.ClearNamespace(cancelled, ""), context.Canceled)
+	_, err = s.ScanNamespace(ctx, "\xff")
+	require.ErrorIs(t, err, ErrInvalidInput)
+	require.ErrorIs(t, s.ClearNamespace(ctx, "\xff"), ErrInvalidInput)
+	k := key{"", "a"}
+	stale := s.rows[k]
+	stale.revision++
+	s.rows[k] = stale
+	out, err := s.ScanNamespace(ctx, "")
+	require.ErrorIs(t, err, ErrInvalidIndex)
+	require.Nil(t, out)
+	require.NoError(t, s.Close())
+	_, err = s.ScanNamespace(ctx, "")
+	require.ErrorIs(t, err, ErrClosed)
+	require.ErrorIs(t, s.ClearNamespace(ctx, ""), ErrClosed)
+}
+
+type cancelScan struct {
+	index
+	cancel context.CancelFunc
+}
+
+func (s cancelScan) Scan(ctx context.Context, opts ...native.ScanOption) iter.Seq2[*native.Record, error] {
+	return func(yield func(*native.Record, error) bool) {
+		for row, err := range s.index.Scan(ctx, opts...) {
+			if !yield(row, err) {
+				return
+			}
+			s.cancel()
+			return
+		}
+	}
+}
+
+func TestCancelledNamespaceScan(t *testing.T) {
+	s := testStore(t, t.TempDir())
+	require.NoError(t, s.Add(t.Context(), []vectorstore.Document{doc("a", "first"), doc("b", "second")}))
+	backend := s.db
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.db = cancelScan{backend, cancel}
+	out, err := s.ScanNamespace(ctx, "")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, out)
+	ctx, cancelClear := context.WithCancel(t.Context())
+	defer cancelClear()
+	s.db = cancelScan{backend, cancelClear}
+	require.ErrorIs(t, s.ClearNamespace(ctx, ""), context.Canceled)
+	s.db = backend
+	out, err = s.ScanNamespace(t.Context(), "")
+	require.NoError(t, err)
+	require.Len(t, out, 2)
+}
+
+type brokenScan struct {
+	index
+	mode string
+}
+
+func (s brokenScan) Scan(ctx context.Context, opts ...native.ScanOption) iter.Seq2[*native.Record, error] {
+	return func(yield func(*native.Record, error) bool) {
+		for row, err := range s.index.Scan(ctx, opts...) {
+			if s.mode == "nil" {
+				yield(nil, nil)
+				return
+			}
+			if yield(row, err) && s.mode == "duplicate" {
+				yield(row, err)
+			}
+			return
+		}
+	}
+}
+
+func TestIncompleteNamespaceScan(t *testing.T) {
+	ctx := t.Context()
+	s := testStore(t, t.TempDir())
+	require.NoError(t, s.Add(ctx, []vectorstore.Document{doc("a", "first"), doc("b", "second")}))
+	backend := s.db
+	for _, mode := range []string{"short", "duplicate", "nil"} {
+		t.Run(mode, func(t *testing.T) {
+			s.db = brokenScan{backend, mode}
+			defer func() { s.db = backend }()
+			out, err := s.ScanNamespace(ctx, "")
+			require.ErrorIs(t, err, ErrInvalidIndex)
+			require.Nil(t, out)
+			require.ErrorIs(t, s.ClearNamespace(ctx, ""), ErrInvalidIndex)
+		})
+	}
+	out, err := s.ScanNamespace(ctx, "")
+	require.NoError(t, err)
+	require.Len(t, out, 2)
 }

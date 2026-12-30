@@ -6,11 +6,15 @@
 //
 // Build a [Registry] and supply one distinct ID and one JSON object per
 // call. The built-in executors run [ValidateCalls] before invoking any tool.
-// Failed validation returns a batch error and no results.
+// Failed validation returns a batch error and no results. A standalone
+// executor leaves batch size limits to its caller.
+//
+// [HandoffToAgent] runs a worker once per task. Check the returned error
+// before using its answer. A parent can request multiple handoffs.
 //
 // Use [NewSequentialExecutor] for dependent operations. For independent
 // calls, use [NewParallelExecutor] with [WithMaxConcurrency]. Check both the
-// batch error and ordered results. [ErrSkipped] means the call never ran.
-// [ErrOutcomeUnknown] means a remote effect might have completed despite a
-// local interruption. Reconcile such writes before retrying them.
+// batch error and ordered results. Check [ErrOutcomeUnknown] first. A remote
+// effect might have completed, so reconcile such writes before retrying.
+// Otherwise [ErrSkipped] means the executor never invoked that call.
 package tool

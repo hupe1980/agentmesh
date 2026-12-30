@@ -3,6 +3,7 @@ package amazonbedrock
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -55,41 +56,84 @@ func NewRetriever(client Client, knowledgeBaseID string, optFns ...func(o *Optio
 	}
 }
 
-// Retrieve queries the Amazon Bedrock knowledge base and returns the results as retrieval documents.
+// Retrieve returns text passages, skipping empty and non-text results.
+// An explicit S3 URI or web URL is available as "location" metadata.
 func (r *Retriever) Retrieve(ctx context.Context, query string) ([]retrieval.Document, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, errors.New("empty amazonbedrock query string")
 	}
 
-	p := bedrockagentruntime.NewRetrievePaginator(r.client, &bedrockagentruntime.RetrieveInput{
-		KnowledgeBaseId: aws.String(r.knowledgeBaseID),
-		RetrievalQuery: &types.KnowledgeBaseQuery{
-			Text: aws.String(query),
-		},
-		RetrievalConfiguration: &r.opts.RetrievalConfiguration,
-	})
-
 	docs := []retrieval.Document{}
-
-	for p.HasMorePages() {
-		page, err := p.NextPage(ctx)
+	seen := map[string]bool{}
+	var token *string
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		page, err := r.client.Retrieve(ctx, &bedrockagentruntime.RetrieveInput{
+			KnowledgeBaseId:        aws.String(r.knowledgeBaseID),
+			RetrievalQuery:         &types.KnowledgeBaseQuery{Text: aws.String(query)},
+			RetrievalConfiguration: &r.opts.RetrievalConfiguration,
+			NextToken:              token,
+		})
 		if err != nil {
 			return nil, err
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if page == nil {
+			return nil, errors.New("amazonbedrock: missing retrieval page")
+		}
+		docs, err = appendText(docs, page.RetrievalResults)
+		if err != nil {
+			return nil, err
+		}
+		token = page.NextToken
+		if token == nil || *token == "" {
+			return docs, nil
+		}
+		if seen[*token] {
+			return nil, errors.New("amazonbedrock: repeated retrieval page token")
+		}
+		seen[*token] = true
+	}
+}
 
-		for _, result := range page.RetrievalResults {
-			docs = append(docs, retrieval.Document{
-				PageContent: aws.ToString(result.Content.Text),
-				Score:       aws.ToFloat64(result.Score),
-				Metadata: map[string]any{
-					"location": aws.ToString(result.Location.S3Location.Uri),
-				},
-			})
+func appendText(docs []retrieval.Document, results []types.KnowledgeBaseRetrievalResult) ([]retrieval.Document, error) {
+	for _, result := range results {
+		c := result.Content
+		if c == nil || (c.Type != "" && c.Type != types.RetrievalResultContentTypeText) {
+			continue
+		}
+		text := aws.ToString(c.Text)
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		score := aws.ToFloat64(result.Score)
+		if math.IsNaN(score) || math.IsInf(score, 0) {
+			return nil, errors.New("amazonbedrock: non-finite score")
+		}
+		doc := retrieval.Document{PageContent: text, Score: score}
+		if uri := locationURI(result.Location); uri != "" {
+			doc.Metadata = map[string]any{"location": uri}
+		}
+		docs = append(docs, doc)
+	}
+	return docs, nil
+}
+
+func locationURI(loc *types.RetrievalResultLocation) string {
+	if loc != nil {
+		switch {
+		case loc.Type == types.RetrievalResultLocationTypeS3 && loc.S3Location != nil:
+			return aws.ToString(loc.S3Location.Uri)
+		case loc.Type == types.RetrievalResultLocationTypeWeb && loc.WebLocation != nil:
+			return aws.ToString(loc.WebLocation.Url)
 		}
 	}
-
-	return docs, nil
+	return ""
 }
 
 // Ensure Retriever implements retrieval.Retriever interface

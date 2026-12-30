@@ -15,6 +15,7 @@ import (
 	"github.com/hupe1980/agentmesh/internal/validate"
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/model"
+	"github.com/hupe1980/agentmesh/model/internal/terminal"
 	"github.com/hupe1980/agentmesh/tool"
 )
 
@@ -245,7 +246,13 @@ func (m *Model) Generate(ctx context.Context, req *model.Request) iter.Seq2[*mod
 }
 
 func completeResponse(response *anthropic.Message) (*model.Response, error) {
+	if response == nil {
+		return nil, terminal.Reject("")
+	}
 	msg, err := convertAnthropicResponseToMessage(response)
+	if stopErr := terminal.Converse(string(response.StopReason), message.HasToolCalls(msg)); stopErr != nil {
+		return nil, stopErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -253,16 +260,32 @@ func completeResponse(response *anthropic.Message) (*model.Response, error) {
 	return &model.Response{Message: msg, FinishReason: string(response.StopReason), Usage: &model.UsageInfo{PromptTokens: in, CompletionTokens: out, TotalTokens: in + out}}, nil
 }
 
+func validBlock(event anthropic.MessageStreamEventUnion, open bool) bool {
+	switch event.Type {
+	case "content_block_start":
+		return !open
+	case "content_block_delta", "content_block_stop":
+		return open
+	default:
+		return !open
+	}
+}
+
 func (m *Model) streamingGenerate(stream *ssestream.Stream[anthropic.MessageStreamEventUnion], yield func(*model.Response, error) bool) {
 	defer func() { _ = stream.Close() }()
 	var reply anthropic.Message
+	var stopped, block bool
 	for stream.Next() {
 		event := stream.Current()
-		if err := reply.Accumulate(event); err != nil {
-			yield(nil, err)
+		if stopped || !validBlock(event, block) || reply.Accumulate(event) != nil {
+			yield(nil, terminal.Reject(""))
 			return
 		}
 		switch e := event.AsAny().(type) {
+		case anthropic.ContentBlockStartEvent:
+			block = true
+		case anthropic.ContentBlockStopEvent:
+			block = false
 		case anthropic.ContentBlockDeltaEvent:
 			if delta, ok := e.Delta.AsAny().(anthropic.TextDelta); ok {
 				if !yield(&model.Response{Message: message.NewAIMessageFromText(delta.Text), Partial: true}, nil) {
@@ -270,20 +293,18 @@ func (m *Model) streamingGenerate(stream *ssestream.Stream[anthropic.MessageStre
 				}
 			}
 		case anthropic.MessageStopEvent:
-			switch reply.StopReason {
-			case anthropic.StopReasonEndTurn, anthropic.StopReasonStopSequence, anthropic.StopReasonToolUse:
-				yield(completeResponse(&reply))
-			default:
-				yield(nil, fmt.Errorf("anthropic: incomplete stream (stop reason %q): %w", reply.StopReason, model.ErrNoResponse))
-			}
-			return
+			stopped = true
 		}
 	}
 	if err := stream.Err(); err != nil {
-		yield(nil, err)
+		yield(nil, terminal.StreamError(err, stopped || reply.StopReason != ""))
 		return
 	}
-	yield(nil, fmt.Errorf("anthropic: stream ended before message_stop: %w", model.ErrNoResponse))
+	if !stopped || block {
+		yield(nil, terminal.Reject(""))
+		return
+	}
+	yield(completeResponse(&reply))
 }
 
 // Helper functions
@@ -378,8 +399,8 @@ func convertAnthropicResponseToMessage(resp *anthropic.Message) (message.Message
 			textParts = append(textParts, message.TextPart{Text: b.Text})
 
 		case "tool_use":
-			if !json.Valid(b.Input) || !strings.HasPrefix(strings.TrimSpace(string(b.Input)), "{") {
-				return nil, fmt.Errorf("anthropic: invalid tool arguments for %q", b.Name)
+			if b.ID == "" || b.Name == "" || !json.Valid(b.Input) || !strings.HasPrefix(strings.TrimSpace(string(b.Input)), "{") {
+				return nil, terminal.Reject("")
 			}
 			toolCalls = append(toolCalls, message.ToolCall{
 				ID:        b.ID,
@@ -396,7 +417,7 @@ func convertAnthropicResponseToMessage(resp *anthropic.Message) (message.Message
 	}
 
 	if len(textParts) == 0 && len(toolCalls) == 0 {
-		return nil, ErrNoContent
+		return nil, terminal.Reject("")
 	}
 
 	return aiMsg, nil

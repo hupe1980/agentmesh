@@ -5,18 +5,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
-	"sort"
 	"strings"
 
 	"github.com/hupe1980/agentmesh/internal/validate"
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/model"
+	"github.com/hupe1980/agentmesh/model/internal/terminal"
 	"github.com/hupe1980/agentmesh/tool"
 	"github.com/openai/openai-go/v2"
 	"github.com/openai/openai-go/v2/packages/param"
 	"github.com/openai/openai-go/v2/shared"
 )
 
+const functionType = "function"
 const typeField = "type"
 
 // Stream represents a streaming response from the OpenAI API.
@@ -266,7 +267,7 @@ func (m *Model) handleStreamingMode(ctx context.Context, params openai.ChatCompl
 	defer cancel()
 	stream := m.client.ChatCompletionsStreaming(ctx, params)
 	if stream == nil {
-		yield(nil, model.ErrNoResponse)
+		yield(nil, terminal.Reject(""))
 		return
 	}
 	defer func() { _ = stream.Close() }()
@@ -290,7 +291,7 @@ func (m *Model) handleBlockingMode(
 	}
 
 	if completion == nil || len(completion.Choices) == 0 {
-		yield(nil, ErrNoChoices)
+		yield(nil, terminal.Reject(""))
 		return
 	}
 
@@ -306,11 +307,28 @@ func (m *Model) handleBlockingMode(
 // buildBlockingResponse constructs a model.Response from a completed API response.
 func (m *Model) buildBlockingResponse(completion *openai.ChatCompletion) (*model.Response, error) {
 	choice := completion.Choices[0]
+	if choice.Index != 0 {
+		return nil, terminal.Reject("")
+	}
+	if choice.Message.Refusal != "" {
+		return nil, terminal.Reject("refusal")
+	}
+	if err := openAIEnding(choice.FinishReason, len(choice.Message.ToolCalls) > 0); err != nil {
+		return nil, err
+	}
 
 	aiMessage := buildAIMessageFromChoice(&choice.Message)
 
+	if len(aiMessage.ToolCalls) != len(choice.Message.ToolCalls) {
+		return nil, terminal.Reject("")
+	}
+	for _, call := range aiMessage.ToolCalls {
+		if call.ID == "" || !terminal.ValidCall(call) {
+			return nil, terminal.Reject("")
+		}
+	}
 	if len(aiMessage.Parts()) == 0 && len(aiMessage.ToolCalls) == 0 {
-		return nil, ErrEmptyMessage
+		return nil, terminal.Reject("")
 	}
 
 	response := &model.Response{
@@ -334,7 +352,7 @@ func (m *Model) buildBlockingResponse(completion *openai.ChatCompletion) (*model
 
 // buildAIMessageFromChoice constructs an AIMessage from an OpenAI chat completion message.
 func buildAIMessageFromChoice(msg *openai.ChatCompletionMessage) *message.AIMessage {
-	text := extractMessageText(msg)
+	text := strings.TrimSpace(msg.Content)
 
 	var parts message.Parts
 	if text != "" {
@@ -352,15 +370,6 @@ func buildAIMessageFromChoice(msg *openai.ChatCompletionMessage) *message.AIMess
 	return aiMessage
 }
 
-// extractMessageText extracts text content from an OpenAI message, falling back to refusal.
-func extractMessageText(msg *openai.ChatCompletionMessage) string {
-	text := strings.TrimSpace(msg.Content)
-	if text == "" {
-		text = strings.TrimSpace(msg.Refusal)
-	}
-	return text
-}
-
 // extractToolCalls extracts tool calls from OpenAI message tool calls.
 func extractToolCalls(openaiToolCalls []openai.ChatCompletionMessageToolCallUnion) []message.ToolCall {
 	if len(openaiToolCalls) == 0 {
@@ -370,7 +379,7 @@ func extractToolCalls(openaiToolCalls []openai.ChatCompletionMessageToolCallUnio
 	toolCalls := make([]message.ToolCall, 0, len(openaiToolCalls))
 	for idx := range openaiToolCalls {
 		tc := &openaiToolCalls[idx]
-		if tc.Type != "function" {
+		if tc.Type != functionType {
 			continue
 		}
 		fn := tc.AsFunction()
@@ -384,144 +393,103 @@ func extractToolCalls(openaiToolCalls []openai.ChatCompletionMessageToolCallUnio
 	return toolCalls
 }
 
-// streamGenerate handles streaming responses from OpenAI API
-//
-//nolint:gocyclo // Streaming requires handling many delta types and states
-func (m *Model) streamGenerate(
-	apiStream Stream,
-	yield func(*model.Response, error) bool,
-) {
-	type toolCallAccumulator struct {
-		id        string
-		typ       string
-		name      strings.Builder
-		arguments strings.Builder
+type toolCallAccumulator struct {
+	id        string
+	typ       string
+	name      strings.Builder
+	arguments strings.Builder
+}
+
+type streamCalls map[int64]*toolCallAccumulator
+
+func (calls streamCalls) add(delta *openai.ChatCompletionChunkChoiceDeltaToolCall) error {
+	if delta.Index < 0 || (delta.Type != "" && delta.Type != functionType) {
+		return terminal.Reject("")
 	}
+	acc := calls[delta.Index]
+	if acc == nil {
+		acc = &toolCallAccumulator{}
+		calls[delta.Index] = acc
+	}
+	if delta.ID != "" {
+		if acc.id != "" && acc.id != delta.ID {
+			return terminal.Reject("")
+		}
+		acc.id = delta.ID
+	}
+	if delta.Type != "" {
+		acc.typ = delta.Type
+	}
+	acc.name.WriteString(delta.Function.Name)
+	acc.arguments.WriteString(delta.Function.Arguments)
+	return nil
+}
 
-	textBuilder := &strings.Builder{}
-	toolCalls := make(map[int64]*toolCallAccumulator)
-	var finishReason string
+// A gap in provider indices means at least one call was lost.
+func (calls streamCalls) finish(text, reason string) (*model.Response, error) {
+	if err := openAIEnding(reason, len(calls) > 0); err != nil {
+		return nil, err
+	}
+	var parts message.Parts
+	if text = strings.TrimSpace(text); text != "" {
+		parts = message.Parts{message.NewTextPart(text)}
+	}
+	if len(parts) == 0 && len(calls) == 0 {
+		return nil, terminal.Reject("")
+	}
+	msg := message.NewAIMessage(parts)
+	for idx := range len(calls) {
+		acc := calls[int64(idx)]
+		if acc == nil || acc.id == "" || acc.typ != functionType {
+			return nil, terminal.Reject("")
+		}
+		call := message.ToolCall{ID: acc.id, Name: acc.name.String(), Type: acc.typ, Arguments: strings.TrimSpace(acc.arguments.String())}
+		if !terminal.ValidCall(call) {
+			return nil, terminal.Reject("")
+		}
+		msg.ToolCalls = append(msg.ToolCalls, call)
+	}
+	return &model.Response{Message: msg, FinishReason: reason}, nil
+}
 
-	for apiStream.Next() {
-		chunk := apiStream.Current()
+func (m *Model) streamGenerate(stream Stream, yield func(*model.Response, error) bool) {
+	var text strings.Builder
+	calls := make(streamCalls)
+	var reason string
+	for stream.Next() {
+		chunk := stream.Current()
 		if len(chunk.Choices) == 0 {
 			continue
 		}
 		choice := chunk.Choices[0]
 		delta := choice.Delta
-
-		// Capture finish reason from the final chunk
-		if choice.FinishReason != "" {
-			finishReason = choice.FinishReason
-		}
-
-		if delta.Content != "" {
-			textBuilder.WriteString(delta.Content)
-			aiMessage := message.NewAIMessageFromText(delta.Content)
-			response := &model.Response{
-				Message: aiMessage,
-				Partial: true, // Streaming chunk
-			}
-			if !yield(response, nil) {
-				return
-			}
-		}
-
 		if delta.Refusal != "" {
-			textBuilder.WriteString(delta.Refusal)
-			aiMessage := message.NewAIMessageFromText(delta.Refusal)
-			response := &model.Response{
-				Message: aiMessage,
-				Partial: true, // Streaming chunk
-			}
-			if !yield(response, nil) {
+			yield(nil, terminal.Reject("refusal"))
+			return
+		}
+		if reason != "" || choice.Index != 0 {
+			yield(nil, terminal.Reject(""))
+			return
+		}
+		reason = choice.FinishReason
+		if delta.Content != "" {
+			text.WriteString(delta.Content)
+			if !yield(&model.Response{Message: message.NewAIMessageFromText(delta.Content), Partial: true}, nil) {
 				return
 			}
 		}
-
-		//nolint:nestif // OpenAI SDK streaming delta handling, complexity is manageable
-		if len(delta.ToolCalls) > 0 {
-			for i := range delta.ToolCalls {
-				tc := &delta.ToolCalls[i]
-				acc, ok := toolCalls[tc.Index]
-				if !ok {
-					acc = &toolCallAccumulator{}
-					toolCalls[tc.Index] = acc
-				}
-				if tc.ID != "" {
-					acc.id = tc.ID
-				}
-				if tc.Type != "" {
-					acc.typ = tc.Type
-				}
-				if name := tc.Function.Name; name != "" {
-					acc.name.WriteString(name)
-				}
-				if args := tc.Function.Arguments; args != "" {
-					acc.arguments.WriteString(args)
-				}
-			}
-		}
-	}
-
-	if err := apiStream.Err(); err != nil {
-		yield(nil, err)
-		return
-	}
-
-	textComplete := finishReason == "stop" && len(toolCalls) == 0
-	toolsComplete := finishReason == "tool_calls" && len(toolCalls) > 0
-	if !textComplete && !toolsComplete {
-		yield(nil, fmt.Errorf("openai: incomplete stream (finish_reason %q): %w", finishReason, model.ErrNoResponse))
-		return
-	}
-
-	finalText := strings.TrimSpace(textBuilder.String())
-	var parts message.Parts
-	if finalText != "" {
-		parts = message.Parts{message.NewTextPart(finalText)}
-	}
-
-	aiMessage := message.NewAIMessage(parts)
-
-	if len(toolCalls) > 0 {
-		indices := make([]int, 0, len(toolCalls))
-		for idx := range toolCalls {
-			indices = append(indices, int(idx))
-		}
-		sort.Ints(indices)
-
-		for _, idx := range indices {
-			acc := toolCalls[int64(idx)]
-			args := strings.TrimSpace(acc.arguments.String())
-			if acc.id == "" || acc.name.Len() == 0 || !strings.HasPrefix(args, "{") || !json.Valid([]byte(args)) {
-				yield(nil, fmt.Errorf("openai: incomplete tool call: %w", model.ErrNoResponse))
+		for i := range delta.ToolCalls {
+			if err := calls.add(&delta.ToolCalls[i]); err != nil {
+				yield(nil, err)
 				return
 			}
-			aiMessage.ToolCalls = append(aiMessage.ToolCalls, message.ToolCall{
-				ID:        acc.id,
-				Name:      acc.name.String(),
-				Type:      acc.typ,
-				Arguments: args,
-			})
 		}
 	}
-
-	if len(aiMessage.Parts()) == 0 && len(aiMessage.ToolCalls) == 0 {
-		yield(nil, ErrEmptyMessage)
+	if err := stream.Err(); err != nil {
+		yield(nil, terminal.StreamError(err, reason != ""))
 		return
 	}
-
-	// Build final response
-	response := &model.Response{
-		Message:      aiMessage,
-		FinishReason: finishReason,
-		Partial:      false, // Final complete response
-		// Note: Streaming doesn't provide usage information or logprobs in OpenAI API
-		// Usage and Logprobs will be nil for streaming responses
-	}
-
-	yield(response, nil)
+	yield(calls.finish(text.String(), reason))
 }
 
 func (m *Model) applyOptions(params *openai.ChatCompletionNewParams, req *model.Request) error {
@@ -841,7 +809,7 @@ func convertTools(tools []tool.Tool) ([]openai.ChatCompletionToolUnionParam, err
 		if definition == nil {
 			continue
 		}
-		if definition.Type != "" && definition.Type != "function" {
+		if definition.Type != "" && definition.Type != functionType {
 			return nil, fmt.Errorf("openai model: unsupported tool type %q", definition.Type)
 		}
 
@@ -1068,4 +1036,11 @@ func tokenBytes(raw []int64) []byte {
 		out[i] = byte(v)
 	}
 	return out
+}
+
+func openAIEnding(reason string, tools bool) error {
+	if tools && reason == "tool_calls" || !tools && reason == "stop" {
+		return nil
+	}
+	return terminal.Reject(reason)
 }

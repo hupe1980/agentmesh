@@ -5,6 +5,7 @@ go 1.26.10
 require (
 	github.com/a2aproject/a2a-go v0.3.2
 	github.com/anthropics/anthropic-sdk-go v1.19.0
+	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.4
 	github.com/aws/aws-sdk-go-v2/config v1.34.5
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.5
 	github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue v1.20.27
@@ -18,7 +19,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/hashicorp/vault/api v1.22.0
-	github.com/hupe1980/vecgo v0.3.0
+	github.com/hupe1980/vecgo v0.5.0
 	github.com/jackc/pgx/v5 v5.14.1
 	github.com/logrusorgru/aurora/v3 v3.0.0
 	github.com/mattn/go-sqlite3 v1.14.52
@@ -57,7 +58,6 @@ require (
 	github.com/Azure/go-ansiterm v0.0.0-20261006220739-8c912ac31dd4 // indirect
 	github.com/Microsoft/go-winio v0.6.2 // indirect
 	github.com/apapsch/go-jsonmerge/v2 v2.0.0 // indirect
-	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.4 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.19 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.22 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.22 // indirect

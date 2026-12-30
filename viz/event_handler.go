@@ -34,15 +34,15 @@ func (h *GraphEventHandler) HandleEvent(ctx context.Context, e event.Event) erro
 	// Update graph state and get visualization update
 	h.updateGraphState(e, &vizEvent)
 
-	// Store event
-	if err := h.server.eventStore.Append(vizEvent); err != nil {
-		return err
+	// Suppress stale attempts in the live feed as well as retained history.
+	if !h.server.eventStore.appendEvent(vizEvent) {
+		return nil
 	}
 
 	// Broadcast via WebSocket
 	h.server.wsHub.BroadcastMessage(Message{
 		Type:  messageEvent,
-		RunID: h.runID,
+		RunID: vizEvent.RunID,
 		Data:  vizEvent,
 	})
 

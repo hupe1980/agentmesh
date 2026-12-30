@@ -83,7 +83,7 @@ const demo = document.querySelector('.demo');
 if (demo) {
   const outcomes = {
     approve: ['Step 04 / 04', 'Order shipped'],
-    reject: ['Stopped at step 03', 'Shipping blocked'],
+    reject: ['Job denied', 'Shipping blocked'],
     review: ['Step 03 / 04', 'Awaiting approval'],
   };
   demo.querySelectorAll('button').forEach(button => button.addEventListener('click', () => {

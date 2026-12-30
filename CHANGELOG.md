@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.3.0 — 2026-12-30
+
+Review tool calls, schedule follow-ups and trace extracted values to the original document. [Compare two return policies](https://hupe1980.github.io/agentmesh/returns.html) without an API key.
+
+### Breaking changes
+
+- **Checkpoints** — Finish format 2 jobs with v0.2.0. Use a fresh store for v0.3.0. It reads format 3 and scheduled records in format 4.
+- **Reviews** — Use `Graph.Reject` instead of `ApprovalRejected` to end a job. Leave a pause pending to defer. Set `ApprovalResponse.User` to the authenticated reviewer.
+- **Loading** — Replace `loader.Pipeline` with explicit loading and `loader.IndexRevision`. Use `NewCharacterSplitter` instead of `NewRecursiveCharacterSplitter`. It counts runes including overlap, preserves separators and records `int64` chunk metadata.
+- **Embeddings** — Rebuild `SimpleEmbedder` indexes. Its test vectors changed. `EmbeddingStore.AddDocuments` copies inputs, so assign stable IDs first. Local cosine requires finite, nonzero vectors.
+- **Retrieval** — Use keyed `retrieval.Document` literals for the optional `ID`. Replace `RecencyReranker` with `NewScoreReranker` and an explicit time policy.
+- **Delegation** — Workers must return committed text. Remove worker retry and validation options. Replace `agent.NewReflection` with an explicit draft check.
+- **Tools** — ReAct and supervisors allow 32 calls, 64 KiB of request data and 64 KiB of public results per batch by default. Configure `WithToolBatchLimits` and `WithToolResultLimit`. Use keyed `ToolReview` literals for `ValidateBatch`.
+- **Models** — Discard previews on `*model.IncompleteResponseError`. Incomplete calls fail before review. Tool middleware receives public text or JSON on success.
+- **Docker** — Pass `Args.Command` as a string slice. Allow exact argument lists with `WithAllowedCommands`. Remove `Config.AutoRemove`.
+- **Diagnostics** — Tool events and spans omit call IDs. Audits report counts and receipt mismatches. `GET /api/runs` returns summaries. Fetch individual runs for events.
+
+### Added
+
+- `agent.AnswerWithSources` identifies supplied passages. `FindQuotes` locates excerpts and `ExtractFields` groups suggestions by field. `loader.IndexRevision` preserves source offsets.
+- `graph.NewMapNode` runs items concurrently and returns results in input order. `graph.Cmd().WaitUntil` saves a deadline for the host scheduler.
+- `Graph.Inspect` reports phase, step and remaining allowance. Reconcile uncertain actions using `agent.UnresolvedToolCalls` and `Graph.CloseReview`.
+- `*agent.ConversationStoreError` preserves a turn after a failed append. `EnsurePendingIndex` indexes SQLite and PostgreSQL review queues.
+- Vecgo v0.5.0 supports session enumeration and logical clearing. A benchmark compares dense, keyword and hybrid retrieval.
+
+### Fixed
+
+- OpenAI embedding batches reject empty inputs and invalid indices. Vector stores check counts before assignment. Local writes validate the batch before publication.
+- Review checks reserve storage for denial or closure. Approved batches consume approval before dispatch.
+- Directory loads skip symlinks. Invalid chunk windows fail early. Bedrock pagination stops on repeated tokens.
+- WebAssembly preserves cancellation and deadline errors. Graph builds reject typed-nil checkpoint stores.
+- Inspector suites compare committed output through `POST /api/tests/{suiteId}/run`. Corrected duration units and filters.
+
 ## v0.2.0 — 2026-12-30
 
 Review tool calls before execution, resume with the original step limit and search local documents with Vecgo.

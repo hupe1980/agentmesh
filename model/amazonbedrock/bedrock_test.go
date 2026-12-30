@@ -248,7 +248,7 @@ func TestModel_Generate(t *testing.T) {
 							Value: types.ToolUseBlock{
 								ToolUseId: aws.String("call_123"),
 								Name:      aws.String("get_weather"),
-								Input:     document.NewLazyDocument(map[string]any{"location": "Berlin"}),
+								Input:     document.NewLazyDocument(map[string]any{"location": "Berlin", "id": int64(9007199254740993)}),
 							},
 						},
 					},
@@ -281,7 +281,7 @@ func TestModel_Generate(t *testing.T) {
 		tc := aiMsg.ToolCalls[0]
 		assert.Equal(t, "call_123", tc.ID)
 		assert.Equal(t, "get_weather", tc.Name)
-		assert.Contains(t, tc.Arguments, "Berlin")
+		assert.JSONEq(t, `{"location":"Berlin","id":9007199254740993}`, tc.Arguments)
 	})
 }
 

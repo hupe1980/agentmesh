@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"iter"
 	"maps"
-
 	"slices"
 	"sort"
 	"time"
@@ -14,10 +13,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/hupe1980/agentmesh/checkpoint"
 	"github.com/hupe1980/agentmesh/event"
+	"github.com/hupe1980/agentmesh/internal/diagnostic"
 	"github.com/hupe1980/agentmesh/internal/safego"
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/pregel"
 )
+
+var errNodeAborted = errors.New("node aborted")
 
 // checkpointRestoreResult contains restored state and pending writes from checkpoint.
 type checkpointRestoreResult struct {
@@ -95,7 +97,7 @@ func restoreCheckpoint(ctx context.Context, cfg CheckpointConfig, run *runConfig
 	if run.resuming && cfg.Checkpointer != nil {
 		saved, err := cfg.Checkpointer.Load(ctx, run.runID)
 		if err != nil {
-			event.Publish(ctx, event.Event{Type: event.EventCheckpointError, Data: map[string]any{"operation": "load"}})
+			event.Publish(ctx, event.Event{Type: event.EventCheckpointError, Data: map[string]any{eventOperation: "load"}})
 			return nil, fmt.Errorf("load checkpoint: %w", err)
 		}
 		cp = saved
@@ -310,7 +312,7 @@ func publishCompletionEvent(ctx context.Context, err error) {
 	switch {
 	case err == nil:
 		event.Publish(ctx, event.Event{Type: event.EventGraphComplete})
-	case !errors.As(err, new(*InterruptError)):
+	case !errors.As(err, new(*InterruptError)) && !errors.As(err, new(*WaitError)):
 		event.Publish(ctx, event.Event{Type: event.EventGraphError, Error: "graph execution failed"})
 	}
 }
@@ -526,6 +528,10 @@ func (a *pregelGraphAdapter) stream(ctx context.Context, cancel context.CancelFu
 		defer close(done)
 		defer close(results)
 		err := safego.Run(func() error { return a.execute(ctx, e, cp) })
+		if a.claimed != nil {
+			publishStop(ctx, event.EventReconciliationRequired, a.claimed)
+			err = errors.Join(ErrReconciliationRequired, err)
+		}
 		publishCompletionEvent(ctx, err)
 		if err != nil {
 			select {
@@ -601,27 +607,26 @@ func prepareResume(run *runConfig, cp *checkpoint.Checkpoint, cfg *ExecutorConfi
 	if !run.resuming {
 		return nil
 	}
-	if cp == nil {
-		return fmt.Errorf("%w: %q", ErrCheckpointNotFound, run.runID)
-	}
-	if err := cp.ValidateIdentity(); err != nil {
+	if err := validateHead(cp, run.runID, cfg); err != nil {
 		return err
-	}
-	if cp.RunID != run.runID {
-		return fmt.Errorf("invalid checkpoint identity or step for run %q", run.runID)
 	}
 	run.initialStep = cp.Superstep
-	if err := validatePosition(cp, cfg); err != nil {
-		return err
-	}
 	if run.pauseID != "" && run.pauseID != cp.PauseID {
 		return ErrStaleApproval
 	}
 	if err := run.validateAnswers(cp, cfg); err != nil {
 		return err
 	}
+	if cp.Stop != nil {
+		return stoppedError(cp.Stop.Kind)
+	}
 	if err := validateDecisions(run.approvals, cp); err != nil {
 		return err
+	}
+	if cp.Committed {
+		if err := cfg.Checkpoint.wait(cp.WaitUntil); err != nil {
+			return err
+		}
 	}
 	run.restoreTurn(cp)
 	run.roots = cp.NextNodes
@@ -633,11 +638,7 @@ func validateDecisions(approvals map[string]*ApprovalResponse, cp *checkpoint.Ch
 		if !slices.Contains(cp.PausedNodes, name) || decision == nil {
 			return fmt.Errorf("invalid approval for %q", name)
 		}
-		switch decision.Decision {
-		case ApprovalApproved:
-		case ApprovalRejected:
-			return fmt.Errorf("%w: %s", ErrApprovalRejected, name)
-		default:
+		if decision.Decision != ApprovalApproved {
 			return fmt.Errorf("unknown decision for %q", name)
 		}
 	}
@@ -682,10 +683,7 @@ func (a *pregelGraphAdapter) execute(ctx context.Context, e *PregelExecutor, cp 
 	return ctx.Err()
 }
 
-func (a *pregelGraphAdapter) continueSnapshot(ctx context.Context, cp *checkpoint.Checkpoint) error {
-	if a.runCfg.continuation == nil {
-		event.Publish(ctx, event.Event{Type: event.EventResume, Superstep: int(cp.Superstep)})
-	}
+func (a *pregelGraphAdapter) recordApprovals(cp *checkpoint.Checkpoint) {
 	if cp.ApprovalMetadata != nil {
 		a.lastHistory = cp.ApprovalMetadata.ApprovalHistory
 		a.historyStep = cp.Superstep
@@ -702,10 +700,21 @@ func (a *pregelGraphAdapter) continueSnapshot(ctx context.Context, cp *checkpoin
 		}
 		a.history = append(a.history, checkpoint.ApprovalRecord{PauseID: cp.PauseID, NodeName: name, Decision: string(response.Decision), Timestamp: ts, Annotations: maps.Clone(response.Annotations), User: response.User, Reason: response.Reason})
 	}
+	if cp.Committed && !cp.PauseAfter && len(cp.NextNodes) == 1 && len(cp.PausedNodes) == 1 && len(a.history) == 1 && len(a.runCfg.answers) == 0 && a.cfg.Checkpoint.Checkpointer != nil {
+		a.approved = cp
+	}
+}
+
+func (a *pregelGraphAdapter) continueSnapshot(ctx context.Context, cp *checkpoint.Checkpoint) error {
+	if a.runCfg.continuation == nil {
+		event.Publish(ctx, event.Event{Type: event.EventResume, Superstep: int(cp.Superstep)})
+	}
+	a.recordApprovals(cp)
 	if !cp.Committed {
 		// The host can fail while obtaining a review. Re-evaluate the guard on
 		// the restored post-action state without executing the completed nodes.
 		a.frontier = cp.CompletedNodes
+		a.waitUntil = cp.WaitUntil
 		return a.finishStep(ctx, cp.Superstep, cp.NextNodes, true)
 	}
 	if cp.PauseAfter {
@@ -717,14 +726,16 @@ func (a *pregelGraphAdapter) continueSnapshot(ctx context.Context, cp *checkpoin
 
 // pregelGraphAdapter adapts ExecutorConfig to the pregel.Graph interface.
 type pregelGraphAdapter struct {
-	reasons        map[string]string
-	lastHistory    []checkpoint.ApprovalRecord
-	historyStep    int64
-	cfg            *ExecutorConfig
-	runCfg         *runConfig
-	bspState       *BSPState                         // BSP-compliant state with read snapshots and write buffering
-	safeYield      func(message.Message, error) bool // Thread-safe yield via channel
-	nodeMiddleware []NodeMiddleware
+	waitUntil         time.Time
+	approved, claimed *checkpoint.Checkpoint
+	reasons           map[string]string
+	lastHistory       []checkpoint.ApprovalRecord
+	historyStep       int64
+	cfg               *ExecutorConfig
+	runCfg            *runConfig
+	bspState          *BSPState                         // BSP-compliant state with read snapshots and write buffering
+	safeYield         func(message.Message, error) bool // Thread-safe yield via channel
+	nodeMiddleware    []NodeMiddleware
 
 	frontier []string
 	slots    map[string]*Command
@@ -811,6 +822,11 @@ func (v *pregelVertexAdapter) Run(
 		return fmt.Errorf("%w: %s", ErrNodeNotFound, v.name)
 	}
 
+	if v.adapter.approved != nil {
+		var seal func()
+		ctx, seal = v.adapter.dispatchContext(ctx)
+		defer seal()
+	}
 	// Publish node start event
 	event.Publish(ctx, event.Event{
 		Type:      event.EventNodeStart,
@@ -821,7 +837,8 @@ func (v *pregelVertexAdapter) Run(
 
 	// Track node execution timing
 	nodeStart := time.Now()
-	var nodeErr error
+	// A panic unwinds this defer before the runtime recovers it.
+	nodeErr := errNodeAborted
 	defer func() {
 		duration := time.Since(nodeStart)
 		if nodeErr != nil {
@@ -830,7 +847,7 @@ func (v *pregelVertexAdapter) Run(
 				Node:      v.name,
 				Timestamp: time.Now(),
 				Duration:  duration,
-				Error:     nodeErr.Error(),
+				Error:     diagnostic.Class(nodeErr),
 				Data:      map[string]any{},
 			})
 		} else {
@@ -903,6 +920,7 @@ func (v *pregelVertexAdapter) Run(
 	}
 	// Each active vertex owns exactly one slot. Only the barrier reads it.
 	*v.adapter.slots[v.name] = *cmd
+	nodeErr = nil
 	return nil
 }
 
@@ -981,9 +999,9 @@ func (a *pregelGraphAdapter) pause(ctx context.Context, step int64, next, pendin
 	if err := a.save(ctx, step, next, request, true); err != nil {
 		return err
 	}
-	phase := "before"
+	phase := phaseBefore
 	if after {
-		phase = "after"
+		phase = phaseAfter
 	}
 	event.Publish(ctx, event.Event{Type: event.EventInterrupt, Superstep: int(step), Data: map[string]any{"phase": phase, "pending": len(pending), "durable": a.cfg.Checkpoint.Checkpointer != nil}})
 	return request
@@ -995,8 +1013,13 @@ func (a *pregelGraphAdapter) save(ctx context.Context, step int64, next []string
 		return nil
 	}
 	cp := a.snapshot(step, next, request, committed)
+	if request != nil {
+		if err := reserveReview(ctx, store, cp); err != nil {
+			return err
+		}
+	}
 	if err := store.Save(ctx, cp); err != nil {
-		event.Publish(ctx, event.Event{Type: event.EventCheckpointError, Superstep: int(step), Data: map[string]any{"operation": "save"}})
+		event.Publish(ctx, event.Event{Type: event.EventCheckpointError, Superstep: int(step), Data: map[string]any{eventOperation: "save"}})
 		return fmt.Errorf("save step %d: %w", step, err)
 	}
 	event.Publish(ctx, event.Event{Type: event.EventCheckpointSave, Superstep: int(step), Data: map[string]any{"committed": committed}})
@@ -1016,6 +1039,7 @@ func (a *pregelGraphAdapter) snapshot(step int64, next []string, request *Interr
 		pending = slices.Clone(request.Pending)
 	}
 	cp := &checkpoint.Checkpoint{
+		WaitUntil:     a.waitUntil,
 		Workflow:      a.cfg.Checkpoint.Workflow,
 		Turn:          a.runCfg.turn,
 		RunID:         a.runCfg.runID,
@@ -1058,21 +1082,43 @@ func (a *pregelGraphAdapter) snapshot(step int64, next []string, request *Interr
 	return cp
 }
 
-func (a *pregelGraphAdapter) commit(ctx context.Context, step int64) error {
-	next := a.stageWrites()
+func (a *pregelGraphAdapter) prepareStep(ctx context.Context, step int64, next []string) (bool, error) {
+	claimed := a.claimed != nil
 	// A review can fail independently of the completed work. Even a node
 	// with no state writes can have performed a non-repeatable action.
 	guarded := slices.ContainsFunc(a.frontier, func(name string) bool { return a.cfg.Interrupt.After[name] != nil })
 	due := step%int64(a.runCfg.checkpointInterval) == 0 || a.runCfg.remaining(step) == 0
-	persist := a.cfg.Checkpoint.Checkpointer != nil && (guarded || len(next) == 0 || len(a.history) > 0 || due)
-	if persist && (guarded || a.bspState.HasPendingWrites()) {
-		if err := a.save(ctx, step, next, nil, false); err != nil {
-			return err
-		}
+	mustPrepare := claimed || guarded || !a.waitUntil.IsZero()
+	persist := a.cfg.Checkpoint.Checkpointer != nil && (mustPrepare || len(next) == 0 || len(a.history) > 0 || due)
+	if !persist || (!mustPrepare && !a.bspState.HasPendingWrites()) {
+		return persist, nil
+	}
+	// A local refusal leaves the claim authoritative. A successful save
+	// supersedes it and an ambiguous write requires a fresh point read.
+	err := a.save(ctx, step, next, nil, false)
+	if localRefusal(err) {
+		return false, err
+	}
+	a.claimed = nil
+	if claimed && err != nil {
+		return false, errors.Join(ErrReviewSave, err)
+	}
+	return err == nil, err
+}
+
+func (a *pregelGraphAdapter) commit(ctx context.Context, step int64) error {
+	next := a.stageWrites()
+	if err := a.schedule(next); err != nil {
+		return err
+	}
+	a.approved = nil
+	persist, err := a.prepareStep(ctx, step, next)
+	if err != nil {
+		return err
 	}
 	a.bspState.CommitBarrier()
-	err := a.finishStep(ctx, step, next, persist)
-	if err != nil && !errors.As(err, new(*InterruptError)) {
+	err = a.finishStep(ctx, step, next, persist)
+	if err != nil && !errors.As(err, new(*InterruptError)) && !errors.As(err, new(*WaitError)) {
 		return err
 	}
 	if event.BusFromContext(ctx) != nil {
@@ -1094,9 +1140,13 @@ func (a *pregelGraphAdapter) finishStep(ctx context.Context, step int64, next []
 		return a.pause(ctx, step, next, pending, true)
 	}
 	if persist {
-		return a.save(ctx, step, next, nil, true)
+		if err := a.save(ctx, step, next, nil, true); err != nil {
+			return err
+		}
 	}
-	return nil
+	at := a.waitUntil
+	a.waitUntil = time.Time{}
+	return a.cfg.Checkpoint.wait(at)
 }
 
 func (a *pregelGraphAdapter) stageWrites() []string {

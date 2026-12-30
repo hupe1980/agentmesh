@@ -54,9 +54,6 @@ type Config struct {
 	// Timeout for the container execution. Zero means no timeout.
 	Timeout time.Duration
 
-	// AutoRemove determines if the container should be removed after execution.
-	AutoRemove bool
-
 	// Privileged runs the container in privileged mode.
 	// WARNING: Use with extreme caution - bypasses most security features.
 	Privileged bool
@@ -97,7 +94,7 @@ type Result struct {
 
 // Run executes a Docker container with the given configuration and returns the result.
 // The container is started, waited for, and its output is captured.
-// If AutoRemove is false, the container is forcefully removed after execution.
+// Cleanup runs after log collection, even for containers that exit immediately.
 func (r *Runner) Run(ctx context.Context, config Config) (*Result, error) {
 	start := time.Now()
 
@@ -120,12 +117,8 @@ func (r *Runner) Run(ctx context.Context, config Config) (*Result, error) {
 		}
 	}
 
-	// Create container
-	// IMPORTANT: AutoRemove must be false to avoid race condition where container
-	// is removed before we can retrieve its logs. We manually remove it after getting logs.
 	hostConfig := &container.HostConfig{
 		NetworkMode: container.NetworkMode(config.NetworkMode),
-		AutoRemove:  false, // Always false to prevent race condition
 		Privileged:  config.Privileged,
 		Mounts:      config.Mounts,
 		Resources: container.Resources{

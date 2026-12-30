@@ -42,7 +42,7 @@ type RunEvents struct {
 	Review    *ReviewStatus    `json:"review,omitempty"`
 	Truncated bool             `json:"truncated,omitempty"`
 	RunID     string           `json:"id"`
-	Events    []ExecutionEvent `json:"events"`
+	Events    []ExecutionEvent `json:"events,omitempty"`
 	StartTime time.Time        `json:"start_time"`
 	EndTime   *time.Time       `json:"end_time,omitempty"`
 	Status    RunStatus        `json:"status"`
@@ -57,15 +57,18 @@ type eventRing struct {
 	latestAttempt uint64
 }
 
-func (r *eventRing) snapshot() *RunEvents {
+func (r *eventRing) snapshot(includeEvents bool) *RunEvents {
 	out := r.RunEvents
 	if r.Review != nil {
 		review := *r.Review
 		out.Review = &review
 	}
-	out.Events = make([]ExecutionEvent, len(r.Events))
-	n := copy(out.Events, r.Events[r.head:])
-	copy(out.Events[n:], r.Events[:r.head])
+	out.Events = nil
+	if includeEvents {
+		out.Events = make([]ExecutionEvent, len(r.Events))
+		n := copy(out.Events, r.Events[r.head:])
+		copy(out.Events[n:], r.Events[:r.head])
+	}
 	if r.EndTime != nil {
 		end := *r.EndTime
 		out.EndTime = &end
@@ -106,13 +109,20 @@ func (es *EventStore) ensureRun(id, graph string) *eventRing {
 
 // Append retains the newest events and keeps status even with zero capacity.
 func (es *EventStore) Append(event ExecutionEvent) error {
+	es.appendEvent(event)
+	return nil
+}
+
+// appendEvent reports whether the event belongs to the current attempt.
+func (es *EventStore) appendEvent(event ExecutionEvent) bool {
 	es.mu.Lock()
 	defer es.mu.Unlock()
 	run := es.ensureRun(event.RunID, "")
 	if event.Attempt > 0 && event.Attempt < run.latestAttempt {
-		return nil
+		return false
 	}
-	if event.Type == EventGraphStart || event.Type == EventResume || event.Type == EventInterrupt {
+	switch event.Type {
+	case EventGraphStart, EventResume, EventInterrupt, EventReviewDenied, EventReconciliationRequired, EventReviewClosed:
 		run.latestAttempt = max(run.latestAttempt, event.Attempt)
 	}
 	if len(run.Events) >= es.maxSize {
@@ -130,10 +140,16 @@ func (es *EventStore) Append(event ExecutionEvent) error {
 	}
 
 	run.transition(event)
-	return nil
+	return true
 }
 
 func (r *eventRing) transition(event ExecutionEvent) {
+	// Generic errors and completion callbacks can follow a review outcome.
+	// Only explicit closure can settle an unresolved case.
+	closing := r.Status == StatusReconciliationRequired && event.Type == EventReviewClosed
+	if r.Status.reviewStopped() && !closing {
+		return
+	}
 	switch event.Type {
 	case EventGraphStart, EventResume:
 		r.Status = StatusRunning
@@ -142,6 +158,16 @@ func (r *eventRing) transition(event ExecutionEvent) {
 		durable, _ := event.Payload.Metadata["durable"].(bool)
 		r.Review = &ReviewStatus{Durable: durable}
 		r.Status = StatusPaused
+		r.EndTime = nil
+	case EventReviewDenied, EventReviewClosed:
+		r.Status = StatusDenied
+		if event.Type == EventReviewClosed {
+			r.Status = StatusClosed
+		}
+		at := event.Timestamp
+		r.EndTime = &at
+	case EventReconciliationRequired:
+		r.Status = StatusReconciliationRequired
 		r.EndTime = nil
 	case EventNodeComplete:
 		if event.Payload.Error != "" {
@@ -236,17 +262,21 @@ func (es *EventStore) GetRun(runID string) (*RunEvents, error) {
 		return nil, fmt.Errorf("run not found: %s", runID)
 	}
 
-	return run.snapshot(), nil
+	return run.snapshot(true), nil
 }
 
 // GetRuns retrieves all runs
 func (es *EventStore) GetRuns() []*RunEvents {
+	return es.runsSnapshot(true)
+}
+
+func (es *EventStore) runsSnapshot(includeEvents bool) []*RunEvents {
 	es.mu.RLock()
 	defer es.mu.RUnlock()
 
 	runs := make([]*RunEvents, 0, len(es.runs))
 	for _, run := range es.runs {
-		runs = append(runs, run.snapshot())
+		runs = append(runs, run.snapshot(includeEvents))
 	}
 
 	return runs
@@ -262,12 +292,15 @@ func (es *EventStore) UpdateRunStatus(runID string, status RunStatus) error {
 		return fmt.Errorf("run not found: %s", runID)
 	}
 
+	if run.Status.reviewStopped() {
+		return nil
+	}
 	run.Status = status
 	if status != StatusPaused {
 		run.Review = nil
 	}
 	run.EndTime = nil
-	if status == StatusCompleted || status == StatusFailed {
+	if status == StatusCanceled || status == StatusCompleted || status == StatusFailed || status == StatusDenied || status == StatusClosed {
 		now := time.Now()
 		run.EndTime = &now
 	}

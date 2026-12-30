@@ -10,12 +10,14 @@ import (
 )
 
 type commonOptions struct {
+	resultLimit     int
+	batch           toolBatchLimits
 	instructions    *Instructions // Dynamic instructions (supports templates and providers)
 	maxIterations   int
 	outputSchema    *schema.OutputSchema
 	streaming       bool                   // Enable streaming mode for real-time output
 	nodeMiddleware  []graph.NodeMiddleware // Node-level middleware (wraps each node)
-	runMiddleware   []graph.RunMiddleware  // Run-level middleware (wraps Run/Resume)
+	runMiddleware   []graph.RunMiddleware
 	modelMiddleware []model.Middleware
 	toolMiddleware  []tool.Middleware
 }
@@ -78,6 +80,24 @@ func WithInstructionsFunc(f func(context.Context, graph.Scope) (string, error)) 
 	}
 }
 
+// WithToolResultLimit sets the total model-facing tool body bytes per group
+// for ReAct and supervisor. The default is 64 KiB. Excess stops publication
+// after execution and cannot roll back tool effects.
+func WithToolResultLimit(maxBytes int) SharedOption {
+	return func(c *commonOptions) { c.resultLimit = maxBytes }
+}
+
+// WithToolBatchLimits bounds the actions in each model reply for [NewReAct]
+// and [NewSupervisor]. The defaults are 32 calls and 64 KiB in total across
+// their IDs, names and argument strings. Both limits must be positive.
+// A sole structured final answer is exempt. The entire batch is rejected
+// on overflow, before review or execution.
+func WithToolBatchLimits(maxCalls, maxBytes int) SharedOption {
+	return func(c *commonOptions) {
+		c.batch = toolBatchLimits{calls: maxCalls, bytes: maxBytes}
+	}
+}
+
 // WithMaxIterations caps graph steps per turn, including work before a pause.
 // Each model or tool node consumes one step. The default is ten.
 func WithMaxIterations(n int) SharedOption {
@@ -90,7 +110,7 @@ func WithMaxIterations(n int) SharedOption {
 
 // WithNodeMiddleware adds node-level middleware to the graph for any agent type.
 // Node middleware wraps each node execution and runs for every node.
-// For middleware that should wrap the entire Run/Resume operation, use WithRunMiddleware.
+// Use WithRunMiddleware to wrap the whole run.
 func WithNodeMiddleware(middleware ...graph.NodeMiddleware) SharedOption {
 	return func(c *commonOptions) {
 		c.nodeMiddleware = append(c.nodeMiddleware, middleware...)
@@ -111,18 +131,8 @@ func WithToolMiddleware(middleware ...tool.Middleware) SharedOption {
 	}
 }
 
-// WithRunMiddleware adds run-level middleware to the agent's graph.
-// Run middleware wraps the entire Run/Resume operation, intercepting:
-//   - Input before execution starts
-//   - Output after execution completes
-//
-// This is useful for:
-//   - Input validation (check user input once at start)
-//   - Output validation (check final output once at end)
-//   - Logging/observability at the run level
-//   - Request/response transformation
-//
-// Middleware is applied in order: first added = outermost wrapper.
+// WithRunMiddleware wraps Run, Resume and Continue. The first middleware
+// added is outermost. Resume and Continue pass nil as the input slice.
 func WithRunMiddleware(middleware ...graph.RunMiddleware) SharedOption {
 	return func(c *commonOptions) {
 		c.runMiddleware = append(c.runMiddleware, middleware...)

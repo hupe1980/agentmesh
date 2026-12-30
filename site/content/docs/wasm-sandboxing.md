@@ -21,13 +21,15 @@ calc, err := wasm.NewWASMTool(ctx, "count", "Count packed items", guest,
 Check `err`, then arrange `calc.Close(ctx)` when the host is done. A memory
 budget smaller than the module minimum fails at compilation. The cap rounds
 down to 64 KiB pages. Result JSON and redirected output streams each have
-a byte limit. Timeouts apply to execution. Compilation is a separate host cost.
+a byte limit. The timeout covers startup, input allocation, execution and
+result extraction. Check `errors.Is(err, context.DeadlineExceeded)`.
+Compilation is a separate host cost.
 
 ## Implement the guest interface
 
 Export linear memory and the functions `allocate(size)`, `execute(ptr, length)`,
 `get_result_ptr()` and `get_result_len()`. Input and returned data are UTF-8 JSON.
-[The calculator](https://github.com/hupe1980/agentmesh/blob/v0.2.0/examples/wasm_tool/src/lib.rs) demonstrates this interface.
+[The calculator](https://github.com/hupe1980/agentmesh/blob/v0.3.0/examples/wasm_tool/src/lib.rs) demonstrates this interface.
 
 ## Know the boundary
 

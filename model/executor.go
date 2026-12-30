@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/hupe1980/agentmesh/event"
+	"github.com/hupe1980/agentmesh/internal/diagnostic"
 	"github.com/hupe1980/agentmesh/logging"
 	"github.com/hupe1980/agentmesh/metrics"
 	"github.com/hupe1980/agentmesh/trace"
@@ -104,7 +105,7 @@ func (e *DefaultExecutor) handleGenerationError(
 	yield func(*Response, error) bool,
 	spanErr *error,
 ) {
-	*spanErr = err
+	*spanErr = diagnostic.SafeError(err)
 
 	// Record error metrics
 	mp := metrics.FromContext(ctx)
@@ -210,7 +211,12 @@ func (e *DefaultExecutor) Generate(ctx context.Context, req *Request) iter.Seq2[
 				metrics.Attr{Key: modelField, Value: e.name}, metrics.Attr{Key: "type", Value: "total"})
 		}
 		if lastResp.FinishReason != "" {
-			eventData["finish_reason"] = lastResp.FinishReason
+			switch lastResp.FinishReason {
+			case "stop", "end_turn", "tool_calls", "tool_use", "STOP", "stop_sequence":
+				eventData["finish_reason"] = lastResp.FinishReason
+			default:
+				eventData["finish_reason"] = "other"
+			}
 		}
 		event.Publish(ctx, event.Event{
 			Type:      event.EventModelComplete,
@@ -236,7 +242,7 @@ func (e *DefaultExecutor) generate(ctx context.Context, req *Request, yield func
 		}
 		if resp == nil || resp.Message == nil || final != nil {
 			cancel()
-			return nil, ErrNoResponse
+			return nil, &IncompleteResponseError{Kind: IncompletePartial}
 		}
 		if !resp.Partial {
 			final = resp
@@ -251,7 +257,7 @@ func (e *DefaultExecutor) generate(ctx context.Context, req *Request, yield func
 		return nil, err
 	}
 	if final == nil {
-		return nil, ErrNoResponse
+		return nil, &IncompleteResponseError{Kind: IncompletePartial}
 	}
 	return final, nil
 }

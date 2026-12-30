@@ -17,6 +17,7 @@ import (
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/model"
 	"github.com/hupe1980/agentmesh/model/internal/content"
+	"github.com/hupe1980/agentmesh/model/internal/terminal"
 	"github.com/hupe1980/agentmesh/tool"
 )
 
@@ -226,6 +227,9 @@ func (m *Model) Generate(ctx context.Context, req *model.Request) iter.Seq2[*mod
 			return
 		}
 		if err := decodeReply(resp.Body, yield); err != nil {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
 			yield(nil, err)
 		}
 	}
@@ -252,10 +256,13 @@ func decodeReply(r io.Reader, yield func(*model.Response, error) bool) error {
 		if part.Error != "" {
 			return fmt.Errorf("ollama: %s", part.Error)
 		}
+		if !part.Done && part.Reason != "" {
+			return terminal.Reject(part.Reason)
+		}
 		text.WriteString(part.Message.Content)
 		for _, tc := range part.Message.ToolCalls {
 			if tc.Function.Name == "" || !object(tc.Function.Arguments) {
-				return errors.New("ollama: incomplete tool call")
+				return terminal.Reject("")
 			}
 			id := tc.ID
 			if id == "" {
@@ -264,8 +271,8 @@ func decodeReply(r io.Reader, yield func(*model.Response, error) bool) error {
 			calls = append(calls, message.ToolCall{ID: id, Name: tc.Function.Name, Type: "function", Arguments: string(tc.Function.Arguments)})
 		}
 		if part.Done {
-			if part.Reason == "length" || (text.Len() == 0 && len(calls) == 0) {
-				return fmt.Errorf("ollama: incomplete reply: %w", model.ErrNoResponse)
+			if err := checkEnd(dec, part, text.Len(), len(calls)); err != nil {
+				return err
 			}
 			msg := message.NewAIMessageFromText(text.String())
 			msg.ToolCalls = calls
@@ -284,7 +291,17 @@ func decodeReply(r io.Reader, yield func(*model.Response, error) bool) error {
 
 func decodeError(err error) error {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return fmt.Errorf("ollama: incomplete reply: %w: %w", model.ErrNoResponse, err)
+		return terminal.Reject("")
 	}
-	return fmt.Errorf("ollama: decode reply: %w", err)
+	return terminal.StreamError(err, false)
+}
+
+func checkEnd(dec *json.Decoder, part chunk, length, count int) error {
+	if part.Reason != "stop" && (part.Reason != "" || count > 0) || length == 0 && count == 0 {
+		return terminal.Reject(part.Reason)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return terminal.Reject("")
+	}
+	return nil
 }

@@ -1,4 +1,7 @@
-// Package graph provides a simplified API for building executable workflows.
+// Package graph builds typed workflows with parallel steps and durable pauses.
+// Consume the iterators returned by [Graph.Run], [Graph.Resume] and [Graph.Continue].
+// [Graph.Reject] and [Graph.CloseReview] update storage immediately. Authorize
+// the reviewer and keep one writer per run through completion of each operation.
 package graph
 
 import (
@@ -8,6 +11,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/hupe1980/agentmesh/checkpoint"
 	"github.com/hupe1980/agentmesh/message"
@@ -53,6 +57,7 @@ type interruptPoint struct {
 // Create with New(), add nodes, then Build() to get an executable Graph.
 // Input is []Message (conversation history), output is Message (response).
 type Builder struct {
+	now         func() time.Time
 	duplicates  []string
 	keys        []StateKey
 	nodes       map[string]*node
@@ -64,13 +69,14 @@ type Builder struct {
 	checkpointer   checkpoint.Checkpointer
 	runID          string
 	nodeMiddleware []NodeMiddleware // Node-level middleware (wraps each node)
-	runMiddleware  []RunMiddleware  // Run-level middleware (wraps Run/Resume)
+	runMiddleware  []RunMiddleware
 	executor       Executor
 }
 
 // Graph is an executable workflow with immutable structure.
 // Created by calling Build() on a Builder.
 type Graph struct {
+	now         func() time.Time
 	compile     sync.Once
 	config      *ExecutorConfig
 	keys        []StateKey
@@ -82,7 +88,7 @@ type Graph struct {
 	checkpointer   checkpoint.Checkpointer
 	runID          string
 	nodeMiddleware []NodeMiddleware // Node-level middleware (wraps each node)
-	runMiddleware  []RunMiddleware  // Run-level middleware (wraps Run/Resume)
+	runMiddleware  []RunMiddleware
 	executor       Executor
 }
 
@@ -245,24 +251,14 @@ func (b *Builder) WithCheckpointer(cp checkpoint.Checkpointer, runID string) *Bu
 
 // WithNodeMiddleware adds node-level middleware to the builder.
 // Node middleware wraps each node execution and runs for every node.
-// For middleware that should wrap the entire Run/Resume operation, use WithRunMiddleware.
+// Use WithRunMiddleware to wrap the whole run.
 func (b *Builder) WithNodeMiddleware(mw ...NodeMiddleware) *Builder {
 	b.nodeMiddleware = append(b.nodeMiddleware, mw...)
 	return b
 }
 
-// WithRunMiddleware adds run-level middleware to the builder.
-// Run middleware wraps the entire Run/Resume operation, intercepting:
-//   - Input before execution starts
-//   - Output after execution completes
-//
-// This is useful for:
-//   - Input validation/guardrails (check user input once at start)
-//   - Output validation/guardrails (check final output once at end)
-//   - Logging/observability at the run level
-//   - Request/response transformation
-//
-// Middleware is applied in order: first added = outermost wrapper.
+// WithRunMiddleware wraps Run, Resume and Continue. The first middleware
+// added is outermost. Resume and Continue pass nil as the input slice.
 func (b *Builder) WithRunMiddleware(mw ...RunMiddleware) *Builder {
 	b.runMiddleware = append(b.runMiddleware, mw...)
 	return b
@@ -336,6 +332,7 @@ func (b *Builder) Build(opts ...BuildOption) (*Graph, error) {
 		exec = &snapshot
 	}
 	return &Graph{
+		now:            b.now,
 		keys:           slices.Clone(b.keys),
 		nodes:          maps.Clone(b.nodes),
 		entryPoints:    slices.Clone(b.entryPoints),
@@ -382,7 +379,6 @@ func (g *Graph) Run(ctx context.Context, input []message.Message, opts ...RunOpt
 		// Convert RunOptions to internal runOptions
 		runOpts := make([]runOption, len(opts))
 		for i, opt := range opts {
-			opt := opt // Capture loop variable
 			runOpts[i] = func(cfg *runConfig) { opt.applyRun(cfg) }
 		}
 		return g.executeWithOptions(ctx, input, runOpts)
@@ -395,19 +391,16 @@ func (g *Graph) Run(ctx context.Context, input []message.Message, opts ...RunOpt
 // [WithResumeValue] per pending node, using the PauseID shown to the reviewer.
 // The host must authorize the reviewer and serialize calls for a run ID.
 func (g *Graph) Resume(ctx context.Context, runID string, opts ...ResumeOption) iter.Seq2[message.Message, error] {
-	// Build the core run function (Resume uses zero input)
 	coreRun := func(ctx context.Context, _ []message.Message) iter.Seq2[message.Message, error] {
 		runOpts := make([]runOption, 0, len(opts)+1)
 		runOpts = append(runOpts, func(cfg *runConfig) { cfg.resuming = true; cfg.runID = runID })
 		for _, opt := range opts {
-			opt := opt // Capture loop variable
 			runOpts = append(runOpts, func(cfg *runConfig) { opt.applyResume(cfg) })
 		}
 
 		return g.executeWithOptions(ctx, nil, runOpts)
 	}
 
-	// Resume always uses nil input
 	return g.applyRunMiddleware(coreRun)(ctx, nil)
 }
 
@@ -448,6 +441,7 @@ func (g *Graph) buildExecutorConfig() *ExecutorConfig {
 			KeyRegistry:    registry,
 		},
 		Checkpoint: CheckpointConfig{
+			now:          g.now,
 			Workflow:     g.workflow,
 			Checkpointer: g.checkpointer,
 			RunID:        g.runID,

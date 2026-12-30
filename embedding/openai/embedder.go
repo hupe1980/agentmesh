@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/hupe1980/agentmesh/internal/floatconv"
 	"github.com/hupe1980/agentmesh/embedding"
+	"github.com/hupe1980/agentmesh/internal/floatconv"
 	"github.com/openai/openai-go/v2"
 	"github.com/openai/openai-go/v2/packages/param"
 )
@@ -116,12 +116,11 @@ func (e *Embedder) Embed(ctx context.Context, text string) ([]float32, error) {
 		return nil, fmt.Errorf("openai embedder: failed to create embedding: %w", err)
 	}
 
-	if len(resp.Data) == 0 {
-		return nil, errors.New("openai embedder: no embeddings returned")
+	rows, err := e.ordered(resp, 1)
+	if err != nil {
+		return nil, err
 	}
-
-	// Convert from float64 (SDK default) to float32 (no precision loss, API data is float32)
-	return floatconv.ToFloat32(resp.Data[0].Embedding), nil
+	return rows[0], nil
 }
 
 // EmbedBatch converts multiple texts into vector embeddings efficiently using a single API call.
@@ -130,21 +129,14 @@ func (e *Embedder) EmbedBatch(ctx context.Context, texts []string) ([][]float32,
 		return nil, errors.New("openai embedder: empty texts slice provided")
 	}
 
-	// Filter out empty strings
-	validTexts := make([]string, 0, len(texts))
 	for _, text := range texts {
-		if text != "" {
-			validTexts = append(validTexts, text)
+		if text == "" {
+			return nil, errors.New("openai embedder: empty text in batch")
 		}
 	}
-
-	if len(validTexts) == 0 {
-		return nil, errors.New("openai embedder: all texts are empty")
-	}
-
 	params := openai.EmbeddingNewParams{
 		Input: openai.EmbeddingNewParamsInputUnion{
-			OfArrayOfStrings: validTexts,
+			OfArrayOfStrings: texts,
 		},
 		Model: e.model,
 	}
@@ -159,17 +151,29 @@ func (e *Embedder) EmbedBatch(ctx context.Context, texts []string) ([][]float32,
 		return nil, fmt.Errorf("openai embedder: failed to create batch embeddings: %w", err)
 	}
 
-	if len(resp.Data) != len(validTexts) {
-		return nil, fmt.Errorf("openai embedder: expected %d embeddings, got %d", len(validTexts), len(resp.Data))
-	}
+	return e.ordered(resp, len(texts))
+}
 
-	// Extract embeddings in order, converting to float32
-	embeddings := make([][]float32, len(resp.Data))
+// Associate vectors with inputs by the API index, independently of wire order.
+func (e *Embedder) ordered(resp *openai.CreateEmbeddingResponse, n int) ([][]float32, error) {
+	if resp == nil || len(resp.Data) == 0 {
+		return nil, errors.New("openai embedder: no embeddings returned")
+	}
+	if len(resp.Data) != n {
+		return nil, fmt.Errorf("openai embedder: expected %d embeddings, got %d", n, len(resp.Data))
+	}
+	out := make([][]float32, n)
 	for i := range resp.Data {
-		embeddings[i] = floatconv.ToFloat32(resp.Data[i].Embedding)
+		r := &resp.Data[i]
+		if r.Index < 0 || r.Index >= int64(n) || out[r.Index] != nil {
+			return nil, errors.New("openai embedder: invalid or repeated embedding index")
+		}
+		if len(r.Embedding) != e.Dimensions() {
+			return nil, fmt.Errorf("openai embedder: expected %d coordinates, got %d", e.Dimensions(), len(r.Embedding))
+		}
+		out[r.Index] = floatconv.ToFloat32(r.Embedding)
 	}
-
-	return embeddings, nil
+	return out, nil
 }
 
 // Dimensions returns the dimensionality of the embedding vectors.

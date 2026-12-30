@@ -3,10 +3,10 @@ package loader
 import (
 	"context"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 // ReaderLoader loads a document from an io.Reader.
@@ -46,15 +46,21 @@ func WithReaderSource(source string) ReaderLoaderOption {
 }
 
 // Load reads the entire content from the reader.
-func (l *ReaderLoader) Load(_ context.Context) ([]Document, error) {
+func (l *ReaderLoader) Load(ctx context.Context) ([]Document, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	data, err := io.ReadAll(l.reader)
 	if err != nil {
 		return nil, err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return []Document{{
 		Content:  string(data),
-		Metadata: l.metadata,
+		Metadata: maps.Clone(l.metadata),
 		Source:   l.source,
 	}}, nil
 }
@@ -88,7 +94,10 @@ func WithFileMetadata(metadata map[string]any) FileLoaderOption {
 }
 
 // Load reads the file content.
-func (l *FileLoader) Load(_ context.Context) ([]Document, error) {
+func (l *FileLoader) Load(ctx context.Context) ([]Document, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(l.path)
 	if err != nil {
 		return nil, err
@@ -99,6 +108,9 @@ func (l *FileLoader) Load(_ context.Context) ([]Document, error) {
 	meta["filename"] = filepath.Base(l.path)
 	meta["extension"] = filepath.Ext(l.path)
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return []Document{{
 		Content:  string(data),
 		Metadata: meta,
@@ -152,65 +164,55 @@ func WithDirectoryMetadata(metadata map[string]any) DirectoryLoaderOption {
 	}
 }
 
-// Load reads all matching files from the directory.
+// Load reads regular files below the selected directory. Skip symlinks,
+// devices and pipes. The host chooses the root and bounds the corpus size.
 func (l *DirectoryLoader) Load(ctx context.Context) ([]Document, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := filepath.Match(l.pattern, ""); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(l.path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	tree := root.FS()
 	var docs []Document
-
-	walkFn := func(path string, d os.DirEntry, err error) error {
+	err = fs.WalkDir(tree, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-
-		// Check for context cancellation
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+		if err = ctx.Err(); err != nil {
+			return err
 		}
-
-		// Skip directories
 		if d.IsDir() {
-			if !l.recursive && path != l.path {
-				return filepath.SkipDir
+			if !l.recursive && path != "." {
+				return fs.SkipDir
 			}
 			return nil
 		}
-
-		// Check pattern match
 		matched, err := filepath.Match(l.pattern, d.Name())
+		if err != nil || !matched || !d.Type().IsRegular() {
+			return err
+		}
+		data, err := fs.ReadFile(tree, path)
 		if err != nil {
 			return err
 		}
-		if !matched {
-			return nil
-		}
-
-		// Read file
-		data, err := os.ReadFile(path) //nolint:gosec // G304: path is validated via WalkDir
-		if err != nil {
-			return err
-		}
-
-		// Build metadata
+		rel := filepath.FromSlash(path)
 		meta := make(map[string]any, len(l.metadata)+3)
 		maps.Copy(meta, l.metadata)
 		meta["filename"] = d.Name()
 		meta["extension"] = filepath.Ext(d.Name())
-		meta["relative_path"] = strings.TrimPrefix(path, l.path+string(filepath.Separator))
-
-		docs = append(docs, Document{
-			Content:  string(data),
-			Metadata: meta,
-			Source:   path,
-		})
-
-		return nil
-	}
-
-	if err := filepath.WalkDir(l.path, walkFn); err != nil {
+		meta["relative_path"] = rel
+		docs = append(docs, Document{Content: string(data), Metadata: meta, Source: filepath.Join(l.path, rel)})
+		return ctx.Err()
+	})
+	if err != nil {
 		return nil, err
 	}
-
 	return docs, nil
 }
 
@@ -251,10 +253,13 @@ func WithStringSource(source string) StringLoaderOption {
 }
 
 // Load returns the string as a document.
-func (l *StringLoader) Load(_ context.Context) ([]Document, error) {
+func (l *StringLoader) Load(ctx context.Context) ([]Document, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return []Document{{
 		Content:  l.content,
-		Metadata: l.metadata,
+		Metadata: maps.Clone(l.metadata),
 		Source:   l.source,
 	}}, nil
 }

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hupe1980/agentmesh/internal/diagnostic"
 	"github.com/hupe1980/agentmesh/internal/safego"
 	"github.com/hupe1980/agentmesh/logging"
 	"github.com/hupe1980/agentmesh/metrics"
@@ -344,12 +345,12 @@ type executionState struct {
 // Returns an error if any precondition fails.
 func (r *Runtime[S, M]) checkExecutionPreconditions(ctx context.Context, state *executionState, logger logging.Logger) error {
 	if err := ctx.Err(); err != nil {
-		logger.Warn("pregel runtime canceled", "superstep", state.superstep, "error", err)
+		logger.Warn("pregel runtime canceled", "superstep", state.superstep, "failure", diagnostic.Class(err))
 		return err
 	}
 
 	if err := r.checkQuotas(ctx); err != nil {
-		logger.Error("quota exceeded", "superstep", state.superstep, "error", err)
+		logger.Error("quota exceeded", "superstep", state.superstep, "failure", diagnostic.Class(err))
 		return err
 	}
 

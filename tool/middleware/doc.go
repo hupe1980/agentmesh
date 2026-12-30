@@ -8,5 +8,6 @@
 // Each admitted batch runs against the current tools. A call ID correlates
 // a request and its result within that batch. Put any reuse of pure reads
 // inside the tool, after authorization, where the application can check
-// freshness and isolate tenants. Treat [AuditMiddleware] output as sensitive.
+// freshness and isolate tenants.
+// [AuditMiddleware] records batch summaries without request or result data.
 package middleware

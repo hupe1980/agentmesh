@@ -170,105 +170,87 @@ func (s *Server) Unregister(id string) error {
 // ExecuteGraph executes a registered graph with visualization enabled.
 // Returns the run ID for tracking execution progress.
 func (s *Server) ExecuteGraph(ctx context.Context, graphID string, input any) (string, error) {
-	runnable, err := s.registry.Get(graphID)
+	// A launched job outlives the HTTP request that started it.
+	id, run, err := s.prepareRun(context.WithoutCancel(ctx), graphID, input)
 	if err != nil {
 		return "", err
 	}
+	go func() { _, _ = run() }()
+	return id, nil
+}
 
-	// Generate unique run ID
-	runID := generateRunID()
-
-	// Initialize run in event store with graph ID
-	s.eventStore.InitRun(runID, graphID)
-
-	// Create run controller
-	controller := NewRunController(runID, runnable)
-	s.mu.Lock()
-	s.activeRuns[runID] = controller
-	s.mu.Unlock()
-
-	// Create execution controller for debugging
-	executionController := NewExecutionController(ctx, runID)
-	s.mu.Lock()
-	s.executionControllers[runID] = executionController
-	s.mu.Unlock()
-
-	// Attach execution controller to context
-	ctx = WithExecutionController(ctx, executionController)
-
-	// Attach event handler to context via event bus with execution interceptor
-	handler := NewGraphEventHandler(s, runID)
-	interceptor := NewExecutionInterceptor(handler)
-
-	// Store state tracker for API access
-	s.mu.Lock()
-	s.graphStateTrackers[runID] = handler.stateTracker
-	s.mu.Unlock()
-
-	// Subscribe interceptor instead of handler for execution control
-	eventBus := event.BusFromContext(ctx)
-	if eventBus == nil {
-		eventBus = event.NewBus()
-		ctx = event.WithBus(ctx, eventBus)
+// prepareRun registers the attempt before exposing its ID. Tests call run
+// synchronously so that cancellation, cleanup and the final outcome stay paired.
+func (s *Server) prepareRun(ctx context.Context, graphID string, input any) (string, func() (any, error), error) {
+	runnable, err := s.registry.Get(graphID)
+	if err != nil {
+		return "", nil, err
 	}
-	eventBus.Subscribe(interceptor)
+	id := generateRunID()
+	s.eventStore.InitRun(id, graphID)
+	controller := newRunController(ctx, id, runnable)
+	execution := NewExecutionController(controller.Context(), id)
+	ctx = WithExecutionController(execution.Context(), execution)
+	handler := NewGraphEventHandler(s, id)
+	s.mu.Lock()
+	s.activeRuns[id] = controller
+	s.executionControllers[id] = execution
+	s.graphStateTrackers[id] = handler.stateTracker
+	s.mu.Unlock()
 
-	// Broadcast run started event
-	s.wsHub.BroadcastMessage(Message{
-		Type:  messageLifecycle,
-		RunID: runID,
-		Data: map[string]any{
-			fieldStatus: "started",
-			"graph":     graphID,
-		},
-	})
-
-	// Execute graph in background
-	// IMPORTANT: Use a detached context so execution isn't cancelled when HTTP request completes
-	// Copy values from request context (event bus, execution controller) but don't inherit cancellation
-	execCtx := context.WithoutCancel(ctx)
-
-	safego.Go(
-		func() error {
-			defer func() {
-				s.mu.Lock()
-				delete(s.activeRuns, runID)
-				delete(s.executionControllers, runID)
-				delete(s.graphStateTrackers, runID)
-				s.mu.Unlock()
-
-				// Stop execution controller
-				executionController.Stop()
-			}()
-
-			// Convert input to map[string]any
-			inputMap, ok := input.(map[string]any)
-			if !ok {
-				inputMap = map[string]any{"content": fmt.Sprintf("%v", input)}
-			}
-
-			// Execute with server options (for graph execution tracking, not agent control)
-			runOpts := []graph.RunOption{
-				graph.WithRunID(runID),
-			}
-
-			for _, err := range runnable.Execute(execCtx, inputMap, runOpts...) {
-				if err == nil {
-					continue
-				}
-				if errors.As(err, new(*graph.InterruptError)) {
-					s.finishAttempt(runID, StatusPaused)
-					return nil
-				}
+	// Do not attach this run's interceptor to a bus shared by other runs.
+	bus := event.NewBus()
+	if parent := event.BusFromContext(ctx); parent != nil {
+		bus.Subscribe(event.HandlerFunc(func(c context.Context, e event.Event) error { parent.Publish(c, e); return nil }))
+	}
+	bus.Subscribe(NewExecutionInterceptor(handler))
+	ctx = event.WithBus(ctx, bus)
+	s.wsHub.BroadcastMessage(Message{Type: messageLifecycle, RunID: id, Data: map[string]any{fieldStatus: "started", "graph": graphID}})
+	return id, func() (any, error) {
+		defer func() {
+			s.mu.Lock()
+			delete(s.activeRuns, id)
+			delete(s.executionControllers, id)
+			delete(s.graphStateTrackers, id)
+			s.mu.Unlock()
+			execution.Stop()
+			controller.cancel()
+		}()
+		var last any
+		err := safego.Run(func() error {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			s.finishAttempt(runID, StatusCompleted)
-			return nil
-		},
-		func(error) { s.finishAttempt(runID, StatusFailed) },
-	)
+			values, ok := input.(map[string]any)
+			if !ok {
+				values = map[string]any{"content": fmt.Sprint(input)}
+			}
+			for output, err := range runnable.Execute(ctx, values, graph.WithRunID(id)) {
+				if err != nil {
+					return err
+				}
+				last = output
+			}
+			return ctx.Err()
+		})
+		s.finishAttempt(id, attemptStatus(err))
+		return last, err
+	}, nil
+}
 
-	return runID, nil
+func attemptStatus(err error) RunStatus {
+	switch {
+	case err == nil:
+		return StatusCompleted
+	case errors.As(err, new(*graph.WaitError)):
+		return StatusWaiting
+	case errors.As(err, new(*graph.InterruptError)):
+		return StatusPaused
+	case errors.Is(err, context.Canceled):
+		return StatusCanceled
+	default:
+		return StatusFailed
+	}
 }
 
 // GetEvents retrieves events for a specific run.
@@ -367,5 +349,5 @@ func (s *Server) finishAttempt(runID string, status RunStatus) {
 		return
 	}
 	s.wsHub.BroadcastMessage(Message{Type: "run_status", RunID: runID, Data: map[string]any{actionRun: run}})
-	s.wsHub.BroadcastMessage(Message{Type: messageLifecycle, RunID: runID, Data: map[string]any{fieldStatus: status}})
+	s.wsHub.BroadcastMessage(Message{Type: messageLifecycle, RunID: runID, Data: map[string]any{fieldStatus: run.Status}})
 }

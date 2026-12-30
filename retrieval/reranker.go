@@ -1,8 +1,12 @@
 package retrieval
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
 )
 
 // Reranker reorders retrieved documents for improved relevance.
@@ -65,38 +69,47 @@ type ScoreReranker struct {
 }
 
 // NewScoreReranker creates a reranker that uses a custom scoring function.
-// Documents are sorted by score in descending order.
+// Scores must be finite. Equal scores keep their original order.
+// Treat the document metadata as read-only.
 func NewScoreReranker(scorer func(ctx context.Context, query string, doc Document) (float64, error)) Reranker {
 	return &ScoreReranker{scorer: scorer}
 }
 
 // Rerank implements Reranker by re-scoring each document.
 func (r *ScoreReranker) Rerank(ctx context.Context, query string, docs []Document) ([]Document, error) {
-	type scored struct {
-		doc   Document
-		score float64
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
-	results := make([]scored, len(docs))
-	for i, doc := range docs {
-		score, err := r.scorer(ctx, query, doc)
-		if err != nil {
+	if r.scorer == nil {
+		return nil, errors.New("retrieval: missing scorer")
+	}
+	ranked := slices.Clone(docs)
+	for i, doc := range ranked {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		results[i] = scored{doc: doc, score: score}
+		if !finite(doc.Score) {
+			return nil, fmt.Errorf("retrieval: non-finite score at rank %d", i+1)
+		}
+		score, err := r.scorer(ctx, query, doc)
+		if err != nil {
+			return nil, fmt.Errorf("retrieval: score rank %d: %w", i+1, err)
+		}
+		if !finite(score) {
+			return nil, fmt.Errorf("retrieval: non-finite result at rank %d", i+1)
+		}
+		ranked[i].Score = score
 	}
-
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].score > results[j].score
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	slices.SortStableFunc(ranked, func(a, b Document) int {
+		return cmp.Compare(b.Score, a.Score)
 	})
-
-	reranked := make([]Document, len(results))
-	for i, r := range results {
-		reranked[i] = r.doc
-		reranked[i].Score = r.score
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
-	return reranked, nil
+	return ranked, nil
 }
 
 // BoostReranker adjusts scores based on metadata field values.
@@ -108,7 +121,9 @@ type BoostReranker struct {
 
 // NewBoostReranker creates a reranker that boosts scores based on metadata.
 // Documents with metadata[field] matching a key in boosts have their score
-// multiplied by the corresponding boost factor.
+// multiplied by the corresponding finite boost factor. Absent, null and
+// unmatched fields use defaultBoost (zero means 1). A present value must
+// be comparable as a Go map key. Equal scores keep their original order.
 func NewBoostReranker(field string, boosts map[any]float64, defaultBoost float64) Reranker {
 	return &BoostReranker{
 		field:        field,
@@ -119,70 +134,29 @@ func NewBoostReranker(field string, boosts map[any]float64, defaultBoost float64
 
 // Rerank implements Reranker by applying boost factors.
 func (r *BoostReranker) Rerank(ctx context.Context, query string, docs []Document) ([]Document, error) {
-	type scored struct {
-		doc   Document
-		score float64
-	}
+	ranker := ScoreReranker{scorer: r.score}
+	return ranker.Rerank(ctx, query, docs)
+}
 
-	results := make([]scored, len(docs))
-	for i, doc := range docs {
-		boost := r.defaultBoost
-		if r.defaultBoost == 0 {
-			boost = 1.0
+func (r *BoostReranker) score(_ context.Context, _ string, doc Document) (float64, error) {
+	boost := r.defaultBoost
+	if boost == 0 {
+		boost = 1
+	}
+	if value := doc.Metadata[r.field]; value != nil {
+		// Check the value itself. A comparable struct can contain an
+		// interface whose dynamic value is a slice or map.
+		if !reflect.ValueOf(value).Comparable() {
+			return 0, errors.New("boost field must be comparable")
 		}
-
-		if doc.Metadata != nil {
-			if val, ok := doc.Metadata[r.field]; ok {
-				if b, exists := r.boosts[val]; exists {
-					boost = b
-				}
-			}
+		if factor, ok := r.boosts[value]; ok {
+			boost = factor
 		}
-
-		results[i] = scored{doc: doc, score: doc.Score * boost}
 	}
-
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].score > results[j].score
-	})
-
-	reranked := make([]Document, len(results))
-	for i, r := range results {
-		reranked[i] = r.doc
-		reranked[i].Score = r.score
+	if !finite(boost) {
+		return 0, errors.New("non-finite boost factor")
 	}
-
-	return reranked, nil
-}
-
-// RecencyReranker boosts more recent documents.
-type RecencyReranker struct {
-	timestampField string
-	decayFactor    float64 // Factor per day, e.g., 0.9 means 10% decay per day
-}
-
-// NewRecencyReranker creates a reranker that boosts recent documents.
-// The decayFactor determines how much older documents are penalized.
-// A factor of 0.9 means documents lose 10% relevance per day.
-func NewRecencyReranker(timestampField string, decayFactor float64) Reranker {
-	return &RecencyReranker{
-		timestampField: timestampField,
-		decayFactor:    decayFactor,
-	}
-}
-
-// Rerank implements Reranker by applying time-based decay.
-func (r *RecencyReranker) Rerank(ctx context.Context, query string, docs []Document) ([]Document, error) {
-	// Implementation would parse timestamps and apply decay
-	// For now, just return documents sorted by original score
-	result := make([]Document, len(docs))
-	copy(result, docs)
-
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].Score > result[j].Score
-	})
-
-	return result, nil
+	return doc.Score * boost, nil
 }
 
 // ChainedReranker applies multiple rerankers in sequence.

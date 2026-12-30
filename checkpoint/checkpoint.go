@@ -5,16 +5,8 @@ import (
 	"time"
 )
 
-// PendingWrite represents a state update that has been produced by a node
-// but not yet applied to the graph state. This enables two-phase commit semantics
-// for checkpointing: save pending writes before applying them, allowing for
-// fine-grained interrupts and human review before state changes take effect.
-//
-// Use cases:
-//   - Interrupt after node execution, before state application
-//   - Human review of pending changes before committing
-//   - Transactional semantics (all-or-nothing updates)
-//   - Audit trail of what was written vs what was applied
+// PendingWrite records an update produced by a completed node. A prepared
+// checkpoint can apply it during recovery without executing that node again.
 type PendingWrite struct {
 	// NodeName is the node that produced this write
 	NodeName string `json:"nodeName"`
@@ -88,9 +80,13 @@ type Checkpoint struct {
 	// Message history is stored in state, not as a separate Messages field.
 	State map[string]any `json:"state"`
 
+	// WaitUntil is the earliest host time for the scheduled frontier.
+	WaitUntil time.Time `json:"waitUntil,omitzero"`
 	// NextNodes is the complete, deduplicated frontier for the next round.
 	NextNodes []string `json:"nextNodes,omitempty"`
-	// Finished distinguishes a terminal snapshot from an initial state.
+	// Stop consumes a review without making this job eligible for Continue.
+	Stop *Stop `json:"stop,omitempty"`
+	// Finished marks a successfully completed turn.
 	Finished bool `json:"finished,omitempty"`
 	// PauseAfter indicates the paused actions have already completed.
 	PauseAfter bool `json:"pauseAfter,omitempty"`
@@ -179,8 +175,10 @@ type ApprovalRecord struct {
 	// PauseID links this decision to the request the reviewer saw.
 	PauseID string `json:"pauseID"`
 
-	// NodeName is the node that was approved/rejected
-	NodeName string `json:"nodeName"`
+	// Nodes and Phase identify a group denial. Individual approvals use NodeName.
+	Nodes    []string `json:"nodes,omitempty"`
+	Phase    string   `json:"phase,omitempty"`
+	NodeName string   `json:"nodeName"`
 
 	// Decision is the approval outcome.
 	Decision string `json:"decision"`

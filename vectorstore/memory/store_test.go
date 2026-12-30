@@ -343,3 +343,156 @@ func TestTopKReference(t *testing.T) {
 		}
 	}
 }
+
+func TestVectorAdmission(t *testing.T) {
+	ctx := t.Context()
+	original := vectorstore.Document{ID: "private-id", Content: "private-body", Embedding: []float32{1, 0}}
+	for name, v := range map[string][]float32{
+		"missing": nil, "empty": {}, "wrong width": {1}, "signed zero": {0, float32(math.Copysign(0, -1))},
+		"nan": {float32(math.NaN()), 1}, "inf": {42, float32(math.Inf(1))}, "negative inf": {1, float32(math.Inf(-1))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := New()
+			require.NoError(t, s.Add(ctx, []vectorstore.Document{original}))
+			bad := original
+			bad.Embedding = v
+			for _, upsert := range []bool{false, true} {
+				err := s.Add(ctx, []vectorstore.Document{
+					{ID: "new", Embedding: []float32{1, 1}},
+					{ID: original.ID, Content: "changed", Embedding: []float32{0, 1}},
+					bad,
+				}, func(o *vectorstore.AddOptions) { o.Upsert = upsert })
+				require.ErrorIs(t, err, ErrInvalidInput)
+				require.NotContains(t, err.Error(), "private")
+				require.NotContains(t, err.Error(), "42")
+				docs, err := s.ScanNamespace(ctx, "")
+				require.NoError(t, err)
+				require.Len(t, docs, 1)
+				require.Equal(t, original.Content, docs[0].Content)
+			}
+		})
+	}
+	t.Run("width lifetime", func(t *testing.T) {
+		s := New()
+		wide := vectorstore.Document{ID: original.ID, Embedding: []float32{1, 2, 3}}
+		require.ErrorIs(t, s.Add(ctx, []vectorstore.Document{original, wide}), ErrInvalidInput)
+		require.NoError(t, s.Add(ctx, nil))
+		_, err := s.Search(ctx, []float32{1}, vectorstore.SearchOptions{})
+		require.NoError(t, err)
+		require.NoError(t, s.Add(ctx, []vectorstore.Document{wide}))
+		require.NoError(t, s.Add(ctx, []vectorstore.Document{original}, func(o *vectorstore.AddOptions) { o.Namespace = "other" }))
+		stats, err := s.Stats(ctx, "")
+		require.NoError(t, err)
+		require.Equal(t, 3, stats.Dimensions)
+		require.NoError(t, s.Delete(ctx, []string{wide.ID}, ""))
+		require.NoError(t, s.Add(ctx, []vectorstore.Document{original}))
+		require.NoError(t, s.ClearNamespace(ctx, ""))
+		require.NoError(t, s.Add(ctx, []vectorstore.Document{wide}))
+		require.NoError(t, s.Close()) // no-op in memory
+		require.ErrorIs(t, s.Add(ctx, []vectorstore.Document{original}), ErrInvalidInput)
+		s.Clear()
+		require.NoError(t, s.Add(ctx, []vectorstore.Document{original}))
+	})
+	t.Run("concurrent first writers", func(t *testing.T) {
+		s := New()
+		start := make(chan struct{})
+		out := make(chan error, 2)
+		for _, width := range []int{2, 3} {
+			go func() {
+				v := make([]float32, width)
+				v[0] = 1
+				<-start
+				out <- s.Add(ctx, []vectorstore.Document{{ID: strconv.Itoa(width), Embedding: v}, {ID: "second", Embedding: v}})
+			}()
+		}
+		close(start)
+		a, b := <-out, <-out
+		if b == nil {
+			a, b = b, a
+		}
+		require.NoError(t, a)
+		require.ErrorIs(t, b, ErrInvalidInput)
+		stats, err := s.Stats(ctx, "")
+		require.NoError(t, err)
+		require.EqualValues(t, 2, stats.DocumentCount)
+	})
+}
+
+func TestVectorQuery(t *testing.T) {
+	ctx := t.Context()
+	valid := vectorstore.Document{ID: "secret", Content: "private", Embedding: []float32{1, 0}}
+	s := New()
+	for _, populated := range []bool{false, true} {
+		if populated {
+			require.NoError(t, s.Add(ctx, []vectorstore.Document{valid}))
+		}
+		for _, v := range [][]float32{nil, {}, {0, 0}, {float32(math.NaN()), 1}, {1, float32(math.Inf(1))}} {
+			out, err := s.Search(ctx, v, vectorstore.SearchOptions{Filter: vectorstore.Eq("key", "none")})
+			require.ErrorIs(t, err, ErrInvalidInput)
+			require.Nil(t, out)
+		}
+		for _, limit := range []float64{math.Inf(-1), math.Inf(1), math.NaN()} {
+			out, err := s.Search(ctx, valid.Embedding, vectorstore.SearchOptions{MinScore: limit})
+			require.ErrorIs(t, err, ErrInvalidInput)
+			require.Nil(t, out)
+		}
+	}
+	out, err := s.Search(ctx, []float32{1}, vectorstore.SearchOptions{Filter: vectorstore.Eq("key", "none")})
+	require.ErrorIs(t, err, ErrInvalidInput)
+	require.Nil(t, out)
+	require.NotContains(t, err.Error(), "secret")
+	bad := New(func(o *Options) { o.Metric = embedding.Metric(99) })
+	require.ErrorIs(t, bad.Add(ctx, []vectorstore.Document{valid}), ErrInvalidInput)
+	_, err = bad.Search(ctx, valid.Embedding, vectorstore.SearchOptions{})
+	require.ErrorIs(t, err, ErrInvalidInput)
+	for _, metric := range []embedding.Metric{embedding.DotProduct, embedding.Euclidean} {
+		zero := []float32{0, 0}
+		store := New(func(o *Options) { o.Metric = metric })
+		require.NoError(t, store.Add(ctx, []vectorstore.Document{{Embedding: zero}}))
+		out, err := store.Search(ctx, zero, vectorstore.SearchOptions{})
+		require.NoError(t, err)
+		require.Len(t, out, 1)
+		require.Equal(t, float64(embedding.Similarity(zero, zero, metric)), out[0].Score)
+	}
+}
+
+func TestVectorPrecision(t *testing.T) {
+	ctx := t.Context()
+	large, small := float32(math.MaxFloat32), float32(math.SmallestNonzeroFloat32)
+	for _, tc := range []struct {
+		name   string
+		metric embedding.Metric
+		a, b   []float32
+		want   float64
+	}{
+		{"huge cosine", embedding.Cosine, []float32{large, large}, []float32{large, 0}, math.Sqrt(.5)},
+		{"tiny cosine", embedding.Cosine, []float32{small, small}, []float32{small, 0}, math.Sqrt(.5)},
+		{"orthogonal", embedding.Cosine, []float32{large, large}, []float32{large, -large}, 0},
+		{"dot overflow", embedding.DotProduct, []float32{large, large}, []float32{large, large}, 2 * float64(large) * float64(large)},
+		{"dot cancellation", embedding.DotProduct, []float32{large, 1, large}, []float32{large, 1, -large}, 1},
+		{"l2 overflow", embedding.Euclidean, []float32{large, 0}, []float32{-large, 0}, 1 / (1 + 2*float64(large))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := New(func(o *Options) { o.Metric = tc.metric })
+			require.NoError(t, store.Add(ctx, []vectorstore.Document{{ID: "b", Embedding: tc.a}, {ID: "a", Embedding: tc.a}}))
+			out, err := store.Search(ctx, tc.b, vectorstore.SearchOptions{})
+			require.NoError(t, err)
+			require.Len(t, out, 2)
+			require.Equal(t, "a", out[0].ID)
+			require.InDelta(t, tc.want, out[0].Score, math.Abs(tc.want)*1e-12)
+			require.Equal(t, out[0].Score, out[1].Score)
+		})
+	}
+}
+
+func TestVectorSelfMatch(t *testing.T) {
+	// Dot product and norm can round differently. Equal nonzero vectors
+	// must still qualify at an inclusive threshold of one.
+	v := []float32{-0.016193675, 0.9563795, -1.7585858}
+	s := New()
+	require.NoError(t, s.Add(t.Context(), []vectorstore.Document{{ID: "self", Embedding: v}}))
+	out, err := s.Search(t.Context(), v, vectorstore.SearchOptions{MinScore: 1})
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	require.Equal(t, 1.0, out[0].Score)
+}

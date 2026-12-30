@@ -1,14 +1,17 @@
-# Delegate to worker agents
+# Delegate a question to a specialist
 
-The supervisor chooses workers through tool calls. Trace each task to the corresponding
-result. A worker can make several model requests, so set budgets for both the supervisor
-and the workers.
+A supervisor can ask one specialist per reply. Three supervisor steps allow
+a model request, one handoff and a final answer. Each worker has one step.
+The handoff accepts a committed text answer and propagates worker errors.
 
-Set `OPENAI_API_KEY` in your environment. This example makes billable model requests.
-Run from the repository root.
+Set `OPENAI_API_KEY` in your environment. This example makes billable model
+requests. Run from the repository root.
 
 ```sh
-go run ./examples/supervisor_agent
+go run ./examples/supervisor_agent "How do I reverse a slice in Go?"
 ```
+
+For a local worker and a deterministic answer check, run
+`go run ./examples/evaluate_draft` without credentials.
 
 [Source](main.go) · [Guide](../../site/content/docs/agents.md)

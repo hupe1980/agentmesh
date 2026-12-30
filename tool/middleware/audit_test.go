@@ -2,6 +2,8 @@ package middleware
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -175,26 +177,6 @@ func TestAuditMiddleware_Wrap(t *testing.T) {
 	})
 }
 
-func TestToJSON(t *testing.T) {
-	t.Parallel()
-
-	t.Run("converts value to JSON string", func(t *testing.T) {
-		t.Parallel()
-
-		result := toJSON(map[string]string{"key": "value"})
-		assert.Equal(t, `{"key":"value"}`, result)
-	})
-
-	t.Run("returns empty string for unmarshable value", func(t *testing.T) {
-		t.Parallel()
-
-		// Channels can't be marshaled to JSON
-		ch := make(chan int)
-		result := toJSON(ch)
-		assert.Equal(t, "", result)
-	})
-}
-
 // erroringToolExecutor creates a tool executor that returns an error.
 func erroringToolExecutor(err error) tool.Executor {
 	return tool.WrapFunc(func(_ context.Context, _ []tool.Call) ([]tool.ExecutionResult, error) {
@@ -215,4 +197,59 @@ func toolExecutorWithResultError(err error) tool.Executor {
 		}
 		return results, nil
 	})
+}
+
+type serializationTrap struct {
+	attempts int
+	payload  string
+}
+
+func (s *serializationTrap) MarshalJSON() ([]byte, error) {
+	s.attempts++
+	return []byte(s.payload), nil
+}
+
+func TestAuditPrivacy(t *testing.T) {
+	logger := newMockLogger()
+	trap := &serializationTrap{payload: `"private-result` + strings.Repeat("x", 1<<20) + `"`}
+	calls := []tool.Call{{ID: "private-id", Name: "lookup", Arguments: "private-argument"}}
+	exec := NewAuditMiddleware(logger).Wrap(tool.WrapFunc(func(context.Context, []tool.Call) ([]tool.ExecutionResult, error) {
+		return []tool.ExecutionResult{{ToolCallID: "private-id", ToolName: "lookup", Result: trap}}, nil
+	}))
+	out, err := exec.Execute(t.Context(), calls)
+	require.NoError(t, err)
+	require.Same(t, trap, out[0].Result)
+	require.Zero(t, trap.attempts)
+	require.NotContains(t, fmt.Sprint(logger.entries), "private")
+}
+
+func TestAuditMismatch(t *testing.T) {
+	a := tool.ExecutionResult{ToolCallID: "a", ToolName: "lookup"}
+	b := tool.ExecutionResult{ToolCallID: "b", ToolName: "lookup"}
+	calls := []tool.Call{{ID: "a", Name: "lookup"}, {ID: "b", Name: "lookup"}}
+	for _, results := range [][]tool.ExecutionResult{{a, b}, {a}, {b, a}, {a, b, a}, {a, a}, {a, {ToolCallID: "b", ToolName: "other"}}} {
+		logger := newMockLogger()
+		exec := NewAuditMiddleware(logger).Wrap(tool.WrapFunc(func(context.Context, []tool.Call) ([]tool.ExecutionResult, error) { return results, nil }))
+		out, err := exec.Execute(t.Context(), calls)
+		require.NoError(t, err)
+		require.Same(t, &results[0], &out[0])
+		require.Len(t, logger.entries, 2)
+		mismatch := len(results) != 2 || results[0].ToolCallID != "a" || results[1].ToolCallID != "b" || results[1].ToolName != "lookup"
+		require.Contains(t, fmt.Sprint(logger.entries[1].args), fmt.Sprint("mismatch ", mismatch))
+	}
+}
+
+func BenchmarkAudit(b *testing.B) {
+	for _, n := range []int{1, 1 << 20} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			calls := []tool.Call{{ID: "a", Name: "lookup"}}
+			exec := NewAuditMiddleware(logging.NoopLogger{}).Wrap(mockToolExecutor(strings.Repeat("x", n)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := exec.Execute(b.Context(), calls); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

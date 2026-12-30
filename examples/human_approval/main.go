@@ -1,4 +1,4 @@
-// Package main demonstrates human-in-the-loop approval workflow.
+// Package main pauses before shipping and simulates a named reviewer.
 package main
 
 import (
@@ -6,78 +6,53 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"time"
+	"os"
 
 	"github.com/hupe1980/agentmesh/checkpoint"
 	"github.com/hupe1980/agentmesh/graph"
 )
 
-var (
-	taskKey   = graph.NewKey[string]("task")
-	statusKey = graph.NewKey[string]("status")
-)
-
 func main() {
 	ctx := context.Background()
-	fmt.Println("=== Human Approval Example ===")
-
-	checkpointer := checkpoint.NewInMemoryCheckpointer()
-	runID := "approval-workflow-001"
-
-	// Build graph with approval checkpoint
-	g := graph.New(taskKey, statusKey)
-
-	g.Node("prepare", func(ctx context.Context, scope graph.Scope) (*graph.Command, error) {
-		fmt.Println("  [prepare] Preparing task for approval")
-		return graph.Set(taskKey, "ship order 42").
-			With(graph.SetValue(statusKey, "awaiting_approval")).
-			To("approve")
-	}, "approve")
-
-	// Node that requires approval before execution
-	g.Node("approve", func(ctx context.Context, scope graph.Scope) (*graph.Command, error) {
-		task := graph.Get(scope, taskKey)
-		fmt.Printf("  [approve] Processing approved task: %s\n", task)
-		return graph.Set(statusKey, "approved").To("execute")
-	}, "execute")
-
-	g.Node("execute", func(ctx context.Context, scope graph.Scope) (*graph.Command, error) {
-		task := graph.Get(scope, taskKey)
-		fmt.Printf("  [execute] Executing: %s\n", task)
-		return graph.Set(statusKey, "completed").End()
-	}, graph.END)
-
-	g.Start("prepare")
-
-	// Add interrupt before the approve node
-	g.InterruptBefore("approve")
-
-	// Configure checkpointer for resume support
-	g.WithWorkflow("human-approval", 1).WithCheckpointer(checkpointer, runID)
-
-	compiled, err := g.Build()
+	const runID, reviewer = "order-42", "operator-1"
+	task := graph.NewKey[string]("task")
+	store := checkpoint.NewInMemoryCheckpointer()
+	g, err := graph.New(task).
+		Node("prepare", func(context.Context, graph.Scope) (*graph.Command, error) {
+			return graph.Set(task, "ship order 42").To("ship")
+		}, "ship").
+		Node("ship", func(_ context.Context, s graph.Scope) (*graph.Command, error) {
+			fmt.Println("Approved", graph.Get(s, task))
+			return graph.To(graph.END)
+		}, graph.END).
+		Start("prepare").InterruptBefore("ship").
+		WithWorkflow("human-approval", 1).WithCheckpointer(store, runID).Build()
 	if err != nil {
 		log.Fatal(err)
 	}
-
-	fmt.Println("\n--- First Run (will pause for approval) ---")
-	_, err = graph.Collect(compiled.Run(ctx, nil))
+	_, err = graph.Collect(g.Run(ctx, nil))
 	var pause *graph.InterruptError
 	if !errors.As(err, &pause) {
-		log.Fatalf("expected a review request, got %v", err)
+		log.Fatalf("expected review, got %v", err)
 	}
-	fmt.Printf("  Paused before %s\n", pause.NodeName)
-
-	fmt.Println("\n--- Resume with Approval ---")
-	approval := &graph.ApprovalResponse{
-		Decision:  graph.ApprovalApproved,
-		Reason:    "Approved by admin",
-		User:      "admin@example.com",
-		Timestamp: time.Now(),
+	cp, err := store.Load(ctx, runID)
+	if err != nil {
+		log.Fatal(err)
 	}
-	for _, err := range compiled.Resume(ctx, runID, graph.WithApproval(pause.PauseID, "approve", approval)) {
+	fmt.Println("Review", cp.State[task.Name()])
+	switch {
+	case len(os.Args) == 2 && os.Args[1] == "deny":
+		if err := g.Reject(ctx, runID, pause.PauseID, reviewer); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("Denied")
+	case len(os.Args) == 1:
+		decision := &graph.ApprovalResponse{Decision: graph.ApprovalApproved, User: reviewer}
+		_, err = graph.Collect(g.Resume(ctx, runID, graph.WithApproval(pause.PauseID, "ship", decision)))
 		if err != nil {
 			log.Fatal(err)
 		}
+	default:
+		log.Fatal("usage: human_approval [deny]")
 	}
 }

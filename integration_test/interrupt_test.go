@@ -172,7 +172,8 @@ func TestInterrupt_WithRejection(t *testing.T) {
 	var interruptErr *graph.InterruptError
 	require.True(t, errors.As(gotErr, &interruptErr))
 	assert.Equal(t, "sensitive", interruptErr.NodeName)
-	_, err = graph.Collect(compiled.Resume(ctx, "review", graph.WithApproval(interruptErr.PauseID, "sensitive", &graph.ApprovalResponse{Decision: graph.ApprovalRejected})))
+	require.NoError(t, compiled.Reject(ctx, "review", interruptErr.PauseID, "operator"))
+	_, err = graph.Collect(compiled.Resume(ctx, "review"))
 	require.ErrorIs(t, err, graph.ErrApprovalRejected)
 	require.False(t, nodeExecuted)
 }

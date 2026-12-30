@@ -131,6 +131,8 @@ func TestConversationalFailure(t *testing.T) {
 			require.ErrorIs(t, err, failure)
 			require.Empty(t, got)
 			require.Empty(t, m.GetStoredMessages("id"))
+			var stored *ConversationStoreError
+			require.Equal(t, where == "store", errors.As(err, &stored))
 			if where == "recall" || where == "cancel" {
 				require.Zero(t, rec.RequestCount())
 			}
@@ -173,5 +175,32 @@ func TestConversationalIncomplete(t *testing.T) {
 			require.Empty(t, got)
 			require.Empty(t, mem.GetStoredMessages("id"))
 		})
+	}
+}
+
+func TestConversationStoreFailure(t *testing.T) {
+	for _, cause := range []error{context.Canceled, errors.New("private writer")} {
+		m := testutil.NewMockMemory()
+		m.RecallFunc = func(context.Context, string, memory.RecallFilter) ([]message.Message, error) {
+			return []message.Message{message.NewAIMessageFromText("prior")}, nil
+		}
+		m.StoreFunc = func(_ context.Context, _ string, turn []message.Message) error {
+			turn[0] = nil
+			turn[2] = nil
+			return cause
+		}
+		producer, err := NewReAct(testutil.NewModelBuilder().WithResponse("final").Build())
+		require.NoError(t, err)
+		g, err := NewConversational(producer, m)
+		require.NoError(t, err)
+		out, err := graph.Collect(g.Run(t.Context(), []message.Message{message.NewHumanMessageFromText("one"), message.NewHumanMessageFromText("two")}, graph.WithInitialValue(SessionIDKey, "secret")))
+		require.Empty(t, out)
+		var failure *ConversationStoreError
+		require.ErrorAs(t, err, &failure)
+		require.ErrorIs(t, err, cause)
+		first := failure.Turn()
+		checkHistory(t, first, []string{"one", "two", "final"})
+		first[0] = nil
+		checkHistory(t, failure.Turn(), []string{"one", "two", "final"})
 	}
 }

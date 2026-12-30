@@ -6,10 +6,10 @@
 {% set title = "AgentMesh" %}
 {% set description = config.description %}
 {% if page %}
-  {% set title = page.title ~ " · AgentMesh Go documentation" %}
+  {% set title = page.title ~ " · AgentMesh for Go" %}
   {% set description = page.description %}
 {% elif section and section.path == "/docs/" %}
-  {% set title = "Go agent and workflow guides · AgentMesh documentation" %}
+  {% set title = "Go AI agent and workflow guides · AgentMesh" %}
   {% set description = section.description %}
 {% elif section %}
   {% set title = section.title %}
@@ -43,6 +43,7 @@
     {% if page %}
     "@type": "TechArticle",
     "headline": {{ page.title | json_encode | safe }},
+    "about": {"@type": "SoftwareSourceCode", "name": "AgentMesh", "programmingLanguage": "Go", "version": "{{ config.extra.version }}", "codeRepository": "{{ repo | safe }}"},
     "isPartOf": {"@type": "CollectionPage", "name": "AgentMesh documentation", "url": {{ docs_url | json_encode | safe }}},
     "mainEntityOfPage": {
       "@type": "WebPage",
@@ -62,6 +63,7 @@
     "@type": "SoftwareSourceCode",
     "programmingLanguage": "Go",
     "codeRepository": "{{ repo | safe }}",
+    "subjectOf": {"@type": "CollectionPage", "name": "AgentMesh documentation", "url": {{ docs_url | json_encode | safe }}},
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "version": "{{ config.extra.version }}",
     "runtimePlatform": "Go {{ config.extra.minimum_go }} or later",

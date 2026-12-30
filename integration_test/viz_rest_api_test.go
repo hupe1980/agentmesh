@@ -390,127 +390,54 @@ func testGetGraphMermaid(t *testing.T, baseURL string) {
 }
 
 func testTestManagement(t *testing.T, baseURL string) {
-	// List tests (should be empty initially)
-	t.Run("ListTests", func(t *testing.T) {
-		resp, err := http.Get(baseURL + "/api/tests")
-		if err != nil {
-			t.Fatalf("Failed to list tests: %v", err)
-		}
+	suites := baseURL + "/api/tests"
+	one := suites + "/case-1"
+	request := func(method, url string, body any, status int, out any) {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		require.NoError(t, err)
+		req, err := http.NewRequestWithContext(t.Context(), method, url, bytes.NewReader(raw))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
 		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("Expected status 200, got %d", resp.StatusCode)
+		require.Equal(t, status, resp.StatusCode)
+		if out != nil {
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(out))
 		}
-
-		var result struct {
-			Suites []map[string]any `json:"suites"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-			t.Fatalf("Failed to decode response: %v", err)
-		}
-
-		if result.Suites == nil {
-			t.Error("Expected suites array, got nil")
-		}
-	})
-
-	// Create test suite
-	t.Run("CreateTestSuite", func(t *testing.T) {
-		suite := map[string]any{
-			"suite_id": "test-suite-1",
-			"graph_id": "test-graph",
-			"tests": []map[string]any{
-				{
-					"name": "test-1",
-					"input": map[string]any{
-						"query": "test input",
-					},
-					"expected_output": map[string]any{
-						"result": "success",
-					},
-				},
-			},
-		}
-		body, _ := json.Marshal(suite)
-
-		resp, err := http.Post(
-			baseURL+"/api/tests/suite",
-			"application/json",
-			bytes.NewReader(body),
-		)
-		if err != nil {
-			t.Fatalf("Failed to create test suite: %v", err)
-		}
-		defer resp.Body.Close()
-
-		// May return 405 if not fully implemented
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusMethodNotAllowed {
-			t.Errorf("Expected status 200 or 405, got %d", resp.StatusCode)
-		}
-		if resp.StatusCode != http.StatusOK {
-			t.Skip("Test suite creation not available")
-		}
-	})
-
-	// Run tests
-	t.Run("RunTests", func(t *testing.T) {
-		request := map[string]any{
-			"suite_id": "test-suite-1",
-			"graph_id": "test-graph",
-		}
-		body, _ := json.Marshal(request)
-
-		resp, err := http.Post(
-			baseURL+"/api/tests/run",
-			"application/json",
-			bytes.NewReader(body),
-		)
-		if err != nil {
-			t.Fatalf("Failed to run tests: %v", err)
-		}
-		defer resp.Body.Close()
-
-		// May return 405 if not fully implemented
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusMethodNotAllowed {
-			t.Errorf("Expected status 200 or 405, got %d", resp.StatusCode)
-		}
-
-		if resp.StatusCode == http.StatusOK {
-			var result struct {
-				Results []map[string]any `json:"results"`
-			}
-			if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-				t.Fatalf("Failed to decode response: %v", err)
-			}
-
-			if len(result.Results) == 0 {
-				t.Error("Expected at least one test result")
-			}
-		}
-	})
-
-	// Delete test
-	t.Run("DeleteTest", func(t *testing.T) {
-		req, err := http.NewRequest(
-			http.MethodDelete,
-			baseURL+"/api/tests/test-suite-1/test-1",
-			nil,
-		)
-		if err != nil {
-			t.Fatalf("Failed to create delete request: %v", err)
-		}
-
-		client := &http.Client{}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("Failed to delete test: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
-			t.Errorf("Expected status 200 or 404, got %d", resp.StatusCode)
-		}
-	})
+	}
+	var list struct {
+		Suites []viz.TestSuite `json:"suites"`
+	}
+	request(http.MethodGet, suites, nil, http.StatusOK, &list)
+	require.NotNil(t, list.Suites)
+	require.Empty(t, list.Suites)
+	suite := viz.TestSuite{ID: "case-1", GraphID: "test-graph", Tests: []viz.TestCase{
+		{Name: "answer", Input: map[string]any{"content": "test"}, Expected: map[string]any{"content": "Test response after tool execution with cost tracking"}},
+		{Name: "mismatch", Expected: map[string]any{"content": "different"}},
+	}}
+	request(http.MethodPost, suites, struct{}{}, http.StatusBadRequest, nil)
+	request(http.MethodPost, suites, suite, http.StatusOK, nil)
+	request(http.MethodPost, suites, suite, http.StatusConflict, nil)
+	request(http.MethodGet, suites, nil, http.StatusOK, &list)
+	require.Len(t, list.Suites, 1)
+	require.Equal(t, suite.ID, list.Suites[0].ID)
+	var result viz.TestRunResponse
+	request(http.MethodPost, one+"/run", struct{}{}, http.StatusOK, &result)
+	require.Equal(t, 2, result.TotalTests)
+	require.Equal(t, 1, result.Passed)
+	require.Equal(t, 1, result.Failed)
+	require.Zero(t, result.Errors)
+	require.Len(t, result.Results, 2)
+	require.Equal(t, viz.TestStatusPassed, result.Results[0].Status)
+	require.Equal(t, viz.TestStatusFailed, result.Results[1].Status)
+	var history viz.TestHistory
+	request(http.MethodGet, one+"/history?test=answer", nil, http.StatusOK, &history)
+	require.Equal(t, 1, history.TotalRuns)
+	request(http.MethodDelete, one, nil, http.StatusOK, nil)
+	request(http.MethodGet, one, nil, http.StatusNotFound, nil)
+	request(http.MethodPost, one+"/run", struct{}{}, http.StatusNotFound, nil)
 }
 
 // TestVizServerInvalidEndpoints tests error handling for invalid requests
@@ -734,6 +661,8 @@ func testGetOpenAPISpec(t *testing.T, baseURL string) {
 		"title: AgentMesh Visualization API",
 		"paths:",
 		"/api/graphs:",
+		"/api/tests/{suiteId}/run:",
+		"/api/tests/{suiteId}:",
 		"/api/runs/{runId}:",
 		"components:",
 		"schemas:",

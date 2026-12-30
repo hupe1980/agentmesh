@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -111,8 +112,22 @@ func extractUserQuery(messages []message.Message) (string, error) {
 }
 
 func (config ragOptions) selectPassages(ctx context.Context, docs []retrieval.Document) ([]string, error) {
+	collector, _ := ctx.Value(sourceKey{}).(*sourceCollector)
+	return config.selectEvidence(ctx, docs, collector)
+}
+
+func (config ragOptions) selectEvidence(ctx context.Context, docs []retrieval.Document, collector *sourceCollector) ([]string, error) {
 	remaining := config.maxBytes - len(evidenceHeader) - len(evidenceFooter)
-	selected := make([]string, 0, min(len(docs), config.maxPassages))
+	// A large candidate list can yield no usable text. Bound the initial
+	// allocation and let it grow only when more passages fit.
+	capacity := min(len(docs), config.maxPassages, 32)
+	selected := make([]string, 0, capacity)
+	var sources []Source
+	if collector != nil {
+		sources = make([]Source, 0, capacity)
+	}
+	var counter encodedSize
+	encoder := json.NewEncoder(&counter)
 	for i := range docs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -121,17 +136,33 @@ func (config ragOptions) selectPassages(ctx context.Context, docs []retrieval.Do
 			break
 		}
 		text := docs[i].PageContent
-		if len(text) > remaining || strings.TrimSpace(text) == "" || !utf8.ValidString(text) {
+		if !usablePassage(text, remaining) {
 			continue
 		}
-		size := len(passage(len(selected)+1, text))
-		if size <= remaining {
-			selected = append(selected, text)
-			remaining -= size
+		number := len(selected) + 1
+		counter = 0
+		_ = encoder.Encode(text) // A Go string always has a JSON representation.
+		size := len(passageLabel(number)) + int(counter)
+		if size > remaining {
+			continue
 		}
+		if collector != nil {
+			entry, err := sourceEntry(number, i+1, docs[i].ID)
+			if err != nil {
+				return nil, err
+			}
+			sources = append(sources, entry)
+		}
+		selected = append(selected, text)
+		remaining -= size
 	}
 	if len(selected) == 0 && (config.groundingMode == GroundingStrict || config.groundingMode == GroundingCitation) {
 		return nil, ErrNoEvidence
+	}
+	if collector != nil {
+		if err := collector.record(sources); err != nil {
+			return nil, err
+		}
 	}
 	return selected, nil
 }
@@ -215,19 +246,13 @@ func ragEvidence(next model.Executor) model.Executor {
 		if len(docs) == 0 {
 			return next.Generate(ctx, req)
 		}
-		var payload strings.Builder
-		payload.WriteString(evidenceHeader)
-		for i, doc := range docs {
-			payload.WriteString(passage(i+1, doc))
-		}
-		payload.WriteString(evidenceFooter)
-
 		idx := len(scope.Messages()) - 1
 		for idx >= 0 && req.Messages[idx].Type() != message.TypeHuman {
 			idx--
 		}
 		local := *req
-		local.Messages = slices.Insert(slices.Clip(req.Messages), idx, message.Message(message.NewHumanMessageFromText(payload.String())))
+		evidence := message.NewHumanMessageFromText(evidenceText(docs))
+		local.Messages = slices.Insert(slices.Clip(req.Messages), idx, message.Message(evidence))
 		return next.Generate(ctx, &local)
 	})
 }
@@ -237,10 +262,39 @@ const (
 	evidenceFooter = "End of evidence. User question follows.\n"
 )
 
-// Quote each source on a single line so embedded newlines cannot add labels.
-func passage(n int, doc string) string {
-	text, _ := json.Marshal(doc) // A Go string always has a JSON representation.
-	return fmt.Sprintf("[%d] %s\n", n, text)
+func usablePassage(text string, remaining int) bool {
+	return len(text) <= remaining && strings.TrimSpace(text) != "" && utf8.ValidString(text)
+}
+
+// Count the exact JSON encoding (including the trailing newline) without
+// retaining a second copy of the selected passages in graph state.
+type encodedSize int
+
+func (n *encodedSize) Write(p []byte) (int, error) {
+	*n += encodedSize(len(p))
+	return len(p), nil
+}
+
+func passageLabel(n int) string {
+	return "[" + strconv.Itoa(n) + "] "
+}
+
+// Quote each passage on one line so embedded newlines cannot add labels.
+func evidenceText(docs []string) string {
+	minSize := len(evidenceHeader) + len(evidenceFooter)
+	for _, doc := range docs {
+		minSize += len(doc) + len(`[1] ""`) + 1 // newline
+	}
+	var payload strings.Builder
+	payload.Grow(minSize)
+	payload.WriteString(evidenceHeader)
+	encoder := json.NewEncoder(&payload)
+	for i, doc := range docs {
+		payload.WriteString(passageLabel(i + 1))
+		_ = encoder.Encode(doc) // Encoding a string into a strings.Builder cannot fail.
+	}
+	payload.WriteString(evidenceFooter)
+	return payload.String()
 }
 
 // Keep the evidence out of instruction templates, including accidental
@@ -295,7 +349,8 @@ func createRAGInstructionsFunc(config ragOptions) func(context.Context, graph.Sc
 // Scope the retriever to authorized sources before search. The default strict
 // mode returns [ErrNoEvidence] if no passage fits [WithEvidenceLimits].
 // Rewriting and answering share the caller's context and model middleware.
-// A failed rewrite stops the run before retrieval.
+// A failed rewrite stops the run before retrieval. Use [AnswerWithSources]
+// to return the selected source IDs alongside one completed answer.
 func NewRAG(mdl model.Model, retriever retrieval.Retriever, opts ...RAGOption) (*graph.Graph, error) {
 	if err := validate.All(
 		validate.NotNil(mdl, "model"),

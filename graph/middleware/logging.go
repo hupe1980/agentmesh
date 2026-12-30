@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/internal/diagnostic"
 )
 
 // LoggingMiddleware creates middleware that logs node execution.
@@ -27,7 +28,7 @@ func LoggingMiddleware(logger *slog.Logger) graph.NodeMiddleware {
 				logger.ErrorContext(ctx, "node failed",
 					"node", nodeName,
 					"duration", duration,
-					"error", err,
+					"failure", diagnostic.Class(err),
 				)
 			} else {
 				logger.DebugContext(ctx, "node completed",

@@ -68,16 +68,7 @@ func (r *VectorStoreRetriever) Retrieve(ctx context.Context, query string) ([]Do
 		return nil, err
 	}
 
-	results := make([]Document, len(docs))
-	for i, doc := range docs {
-		results[i] = Document{
-			PageContent: doc.Content, // VectorStore uses Content, Retriever uses PageContent
-			Score:       doc.Score,
-			Metadata:    doc.Metadata,
-		}
-	}
-
-	return results, nil
+	return vectorDocuments(ctx, docs)
 }
 
 // WithK sets the maximum number of documents to retrieve.

@@ -13,6 +13,7 @@ import (
 
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/model"
+	"github.com/hupe1980/agentmesh/model/internal/terminal"
 )
 
 // DefaultModelID is the default Bedrock model to use if none specified.
@@ -168,16 +169,7 @@ func (m *Model) Generate(ctx context.Context, req *model.Request) iter.Seq2[*mod
 			return
 		}
 
-		msg := convertBedrockOutputToMessage(output)
-
-		resp := &model.Response{
-			Message:      msg,
-			FinishReason: string(output.StopReason),
-			Usage:        convertUsage(output.Usage),
-			Partial:      false,
-		}
-
-		yield(resp, nil)
+		yield(blockingResponse(output))
 	}
 }
 
@@ -205,7 +197,7 @@ func (m *Model) streamingGenerate(
 	}
 
 	if output == nil || output.GetStream() == nil {
-		yield(nil, model.ErrNoResponse)
+		yield(nil, terminal.Reject(""))
 		return
 	}
 	stream := output.GetStream()
@@ -215,6 +207,7 @@ func (m *Model) streamingGenerate(
 
 // streamState holds the accumulated state during streaming.
 type streamState struct {
+	stopped        bool
 	textBuffer     strings.Builder
 	toolCalls      []message.ToolCall
 	currentToolUse *toolUseBuilder
@@ -233,7 +226,7 @@ func (m *Model) readStream(ctx context.Context, stream *bedrockruntime.ConverseS
 		case event, ok := <-events:
 			if !ok {
 				if err := stream.Err(); err != nil {
-					yield(nil, fmt.Errorf("bedrock stream error: %w", err))
+					yield(nil, terminal.StreamError(err, state.stopped))
 					return
 				}
 				m.yieldFinalResponse(state, yield)
@@ -252,36 +245,33 @@ func (m *Model) handleStreamEvent(
 	state *streamState,
 	yield func(*model.Response, error) bool,
 ) bool {
+	if state.stopped {
+		if _, ok := event.(*types.ConverseStreamOutputMemberMetadata); !ok {
+			yield(nil, terminal.Reject(""))
+			return false
+		}
+	}
 	switch e := event.(type) {
 	case *types.ConverseStreamOutputMemberContentBlockDelta:
 		return m.handleContentBlockDelta(e, state, yield)
 	case *types.ConverseStreamOutputMemberContentBlockStart:
 		if start, ok := e.Value.Start.(*types.ContentBlockStartMemberToolUse); ok {
+			if state.currentToolUse != nil {
+				yield(nil, terminal.Reject(""))
+				return false
+			}
 			state.currentToolUse = &toolUseBuilder{
-				id:        aws.ToString(start.Value.ToolUseId),
-				name:      aws.ToString(start.Value.Name),
-				inputJSON: "",
+				id:   aws.ToString(start.Value.ToolUseId),
+				name: aws.ToString(start.Value.Name),
 			}
 		}
 	case *types.ConverseStreamOutputMemberContentBlockStop:
-		if state.currentToolUse != nil {
-			argsJSON := state.currentToolUse.inputJSON
-			if argsJSON == "" {
-				argsJSON = "{}"
-			}
-			if state.currentToolUse.name == "" || state.currentToolUse.id == "" || !strings.HasPrefix(strings.TrimSpace(argsJSON), "{") || !json.Valid([]byte(argsJSON)) {
-				yield(nil, fmt.Errorf("bedrock: incomplete tool call: %w", model.ErrNoResponse))
-				return false
-			}
-			state.toolCalls = append(state.toolCalls, message.ToolCall{
-				ID:        state.currentToolUse.id,
-				Name:      state.currentToolUse.name,
-				Type:      "function",
-				Arguments: argsJSON,
-			})
-			state.currentToolUse = nil
+		if err := state.finishTool(); err != nil {
+			yield(nil, err)
+			return false
 		}
 	case *types.ConverseStreamOutputMemberMessageStop:
+		state.stopped = true
 		state.stopReason = string(e.Value.StopReason)
 	case *types.ConverseStreamOutputMemberMetadata:
 		state.usage = convertUsage(e.Value.Usage)
@@ -304,20 +294,23 @@ func (m *Model) handleContentBlockDelta(
 		}
 		return yield(resp, nil)
 	case *types.ContentBlockDeltaMemberToolUse:
-		if state.currentToolUse != nil {
-			state.currentToolUse.inputJSON += aws.ToString(delta.Value.Input)
+		if state.currentToolUse == nil {
+			yield(nil, terminal.Reject(""))
+			return false
 		}
+		state.currentToolUse.inputJSON.WriteString(aws.ToString(delta.Value.Input))
 	}
 	return true
 }
 
 // yieldFinalResponse yields the final complete response.
 func (m *Model) yieldFinalResponse(state *streamState, yield func(*model.Response, error) bool) {
-	reason := types.StopReason(state.stopReason)
-	textComplete := state.textBuffer.Len() > 0 && len(state.toolCalls) == 0 && (reason == types.StopReasonEndTurn || reason == types.StopReasonStopSequence)
-	toolsComplete := len(state.toolCalls) > 0 && reason == types.StopReasonToolUse
-	if state.currentToolUse != nil || (!textComplete && !toolsComplete) {
-		yield(nil, fmt.Errorf("bedrock: incomplete stream (stop reason %q): %w", state.stopReason, model.ErrNoResponse))
+	if err := terminal.Converse(state.stopReason, len(state.toolCalls) > 0); err != nil {
+		yield(nil, err)
+		return
+	}
+	if state.currentToolUse != nil || state.textBuffer.Len() == 0 && len(state.toolCalls) == 0 {
+		yield(nil, terminal.Reject(""))
 		return
 	}
 	msg := message.NewAIMessageFromText(state.textBuffer.String())
@@ -329,7 +322,7 @@ func (m *Model) yieldFinalResponse(state *streamState, yield func(*model.Respons
 type toolUseBuilder struct {
 	id        string
 	name      string
-	inputJSON string
+	inputJSON strings.Builder
 }
 
 // Capabilities returns the features supported by this Bedrock model.
@@ -415,3 +408,44 @@ func (m *Model) getSupportedModalities() []string {
 
 // Ensure Model implements model.Model interface
 var _ model.Model = (*Model)(nil)
+
+func blockingResponse(output *bedrockruntime.ConverseOutput) (*model.Response, error) {
+	if output == nil {
+		return nil, terminal.Reject("")
+	}
+	msg := convertBedrockOutputToMessage(output)
+	if err := terminal.Converse(string(output.StopReason), message.HasToolCalls(msg)); err != nil {
+		return nil, err
+	}
+	if msg == nil || (!message.HasToolCalls(msg) && msg.String() == "") {
+		return nil, terminal.Reject("")
+	}
+
+	resp := &model.Response{
+		Message:      msg,
+		FinishReason: string(output.StopReason),
+		Usage:        convertUsage(output.Usage),
+		Partial:      false,
+	}
+
+	return resp, nil
+}
+func (state *streamState) finishTool() error {
+	if state.currentToolUse != nil {
+		argsJSON := state.currentToolUse.inputJSON.String()
+		if argsJSON == "" {
+			argsJSON = "{}"
+		}
+		if state.currentToolUse.name == "" || state.currentToolUse.id == "" || !strings.HasPrefix(strings.TrimSpace(argsJSON), "{") || !json.Valid([]byte(argsJSON)) {
+			return terminal.Reject("")
+		}
+		state.toolCalls = append(state.toolCalls, message.ToolCall{
+			ID:        state.currentToolUse.id,
+			Name:      state.currentToolUse.name,
+			Type:      "function",
+			Arguments: argsJSON,
+		})
+		state.currentToolUse = nil
+	}
+	return nil
+}

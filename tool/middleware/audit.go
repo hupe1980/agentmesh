@@ -2,93 +2,53 @@ package middleware
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"time"
 
+	"github.com/hupe1980/agentmesh/internal/diagnostic"
 	"github.com/hupe1980/agentmesh/logging"
 	"github.com/hupe1980/agentmesh/tool"
 )
 
-// AuditMiddleware logs tool executions for compliance and debugging.
-type AuditMiddleware struct {
-	logger logging.Logger
-}
+// AuditMiddleware records batch counts and timing without inspecting payloads.
+type AuditMiddleware struct{ logger logging.Logger }
 
-// NewAuditMiddleware creates a new audit middleware.
+// NewAuditMiddleware records operational summaries. A nil logger disables it.
 func NewAuditMiddleware(logger logging.Logger) *AuditMiddleware {
-	return &AuditMiddleware{
-		logger: logger,
-	}
+	return &AuditMiddleware{logger: logger}
 }
 
-// Wrap wraps the tool executor with audit logging.
+// Wrap flags receipt mismatches without altering the executor's response.
 func (m *AuditMiddleware) Wrap(next tool.Executor) tool.Executor {
+	if m.logger == nil {
+		return next
+	}
 	return tool.WrapFunc(func(ctx context.Context, calls []tool.Call) ([]tool.ExecutionResult, error) {
+		m.logger.Info("tool execution started", "count", len(calls))
 		start := time.Now()
-
-		// Log execution start
-		if m.logger != nil {
-			callSummary := make([]map[string]any, len(calls))
-			for i, call := range calls {
-				callSummary[i] = map[string]any{
-					"id":   call.ID,
-					"name": call.Name,
-				}
-			}
-			m.logger.Info("tool execution started", "calls", callSummary, "count", len(calls))
-		}
-
-		// Execute
 		results, err := next.Execute(ctx, calls)
 		duration := time.Since(start)
-
-		// Log execution completion
-		if m.logger != nil { //nolint:nestif // acceptable complexity for comprehensive audit logging
-			if err != nil {
-				m.logger.Error("tool execution failed", "error", err.Error(), "duration", duration.String())
-			} else {
-				// Log results
-				resultSummary := make([]map[string]interface{}, len(results))
-				errorCount := 0
-				for i, result := range results {
-					summary := map[string]interface{}{
-						"call_id": calls[i].ID,
-						"tool":    calls[i].Name,
-						"success": result.Error == nil,
-					}
-					if result.Error != nil {
-						summary["error"] = result.Error.Error()
-						errorCount++
-					} else {
-						// Truncate result for logging
-						resultStr := toJSON(result.Result)
-						if len(resultStr) > 100 {
-							summary["result"] = resultStr[:100] + "..."
-						} else {
-							summary["result"] = resultStr
-						}
-					}
-					resultSummary[i] = summary
+		mismatch := len(results) != len(calls)
+		cause := err
+		failures := 0
+		for i, r := range results {
+			if i >= len(calls) || r.ToolCallID != calls[i].ID || r.ToolName != calls[i].Name {
+				mismatch = true
+			}
+			if r.Error != nil {
+				failures++
+				if cause == nil || errors.Is(r.Error, tool.ErrOutcomeUnknown) {
+					cause = r.Error
 				}
-
-				m.logger.Info("tool execution completed",
-					"duration", duration.String(),
-					"total", len(results),
-					"errors", errorCount,
-					"results", resultSummary,
-				)
 			}
 		}
-
+		fields := []any{"count", len(calls), "receipts", len(results), "errors", failures,
+			"mismatch", mismatch, "duration", duration, "failure", diagnostic.Class(cause)}
+		if err != nil {
+			m.logger.Error("tool execution failed", fields...)
+		} else {
+			m.logger.Info("tool execution completed", fields...)
+		}
 		return results, err
 	})
-}
-
-// toJSON safely converts a value to JSON string, returning empty string on error.
-func toJSON(v any) string {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return ""
-	}
-	return string(data)
 }

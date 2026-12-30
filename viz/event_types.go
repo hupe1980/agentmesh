@@ -83,27 +83,37 @@ func ConvertGraphEvent(graphEvent event.Event, runID string) ExecutionEvent {
 	if graphEvent.RunID != "" {
 		runID = graphEvent.RunID
 	}
-	event := ExecutionEvent{
+	e := ExecutionEvent{
 		Attempt:   graphEvent.Attempt,
 		ID:        generateEventID(),
 		RunID:     runID,
 		Type:      mapGraphEventType(graphEvent.Type),
 		Timestamp: graphEvent.Timestamp,
 		Superstep: graphEvent.Superstep,
-		Node:      graphEvent.Node,
-		Duration:  graphEvent.Duration,
-		Payload: EventPayload{
-			Error:    graphEvent.Error,
-			Metadata: graphEvent.Data,
-		},
 	}
+	switch graphEvent.Type {
+	case event.EventReviewDenied, event.EventReconciliationRequired, event.EventReviewClosed:
+		// Limit the timeline and live feed to the public review projection.
+		metadata := make(map[string]any, 2)
+		if phase, _ := graphEvent.Data["phase"].(string); phase == "before" || phase == "after" {
+			metadata["phase"] = phase
+		}
+		if count, ok := graphEvent.Data["count"].(int); ok && count > 0 {
+			metadata["count"] = count
+		}
+		e.Payload.Metadata = metadata
+		return e
+	}
+	e.Node = graphEvent.Node
+	e.Duration = graphEvent.Duration
+	e.Payload = EventPayload{Error: graphEvent.Error, Metadata: graphEvent.Data}
 
 	// Extract additional data from graph event
 	if graphEvent.Data != nil {
-		extractPayloadData(&event.Payload, graphEvent.Data)
+		extractPayloadData(&e.Payload, graphEvent.Data)
 	}
 
-	return event
+	return e
 }
 
 // mapGraphEventType maps event.Type to viz.EventType.
@@ -141,6 +151,12 @@ func mapGraphEventType(graphType event.Type) EventType {
 		return EventInterrupt
 	case event.EventResume:
 		return EventResume
+	case event.EventReviewDenied:
+		return EventReviewDenied
+	case event.EventReconciliationRequired:
+		return EventReconciliationRequired
+	case event.EventReviewClosed:
+		return EventReviewClosed
 	case event.EventModelStart:
 		return EventModelStart
 	case event.EventModelComplete:
@@ -238,7 +254,10 @@ const (
 	EventCheckpointLoad  EventType = "checkpoint_load"
 	EventCheckpointError EventType = "checkpoint_error"
 
-	EventResume EventType = "resume"
+	EventResume                 EventType = "resume"
+	EventReviewDenied           EventType = "review_denied"
+	EventReconciliationRequired EventType = "reconciliation_required"
+	EventReviewClosed           EventType = "review_closed"
 
 	EventModelStart    EventType = "model_start"
 	EventModelComplete EventType = "model_complete"

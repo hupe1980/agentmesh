@@ -6,5 +6,8 @@
 // access before sharing the inspector.
 //
 // [EventStore] retains a bounded number of events per run. Clear runs when
-// finished. Diagnostic events are independent of durable checkpoints.
+// finished. [StatusDenied] and [StatusClosed] indicate a stopped run.
+// [StatusReconciliationRequired] means the host must check external effects.
+// These are local observations. Authorize the caller and load the latest
+// checkpoint before taking any action.
 package viz

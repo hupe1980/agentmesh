@@ -34,7 +34,7 @@ func TestDecisionIsScopedToOneOccurrence(t *testing.T) {
 	require.ErrorIs(t, err, graph.ErrRunExists)
 	_, err = graph.Collect(g.Resume(ctx, "job"))
 	require.ErrorAs(t, err, &pause)
-	_, err = graph.Collect(g.Resume(ctx, "job", graph.WithApproval(pause.PauseID, "write", &graph.ApprovalResponse{Decision: graph.ApprovalRejected})))
+	_, err = graph.Collect(g.Resume(ctx, "job", graph.WithApproval(pause.PauseID, "write", &graph.ApprovalResponse{Decision: graph.ApprovalDecision("rejected")})))
 	require.Error(t, err)
 	require.Zero(t, calls.Load())
 	_, err = graph.Collect(g.Resume(ctx, "job", graph.WithApproval(pause.PauseID, "write", &graph.ApprovalResponse{Decision: graph.ApprovalApproved})))
@@ -155,7 +155,7 @@ func TestParallelGuardHistory(t *testing.T) {
 	for _, opts := range [][]graph.ResumeOption{
 		{allow("a"), allow("a"), allow("b")},
 		{allow("a"), graph.WithApproval("different", "b", &graph.ApprovalResponse{Decision: graph.ApprovalApproved})},
-		{allow("a"), graph.WithApproval(first, "b", &graph.ApprovalResponse{Decision: graph.ApprovalRejected})},
+		{allow("a"), graph.WithApproval(first, "b", &graph.ApprovalResponse{Decision: graph.ApprovalDecision("rejected")})},
 	} {
 		_, err = graph.Collect(g.Resume(ctx, "job", opts...))
 		require.Error(t, err)

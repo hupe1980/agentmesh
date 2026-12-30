@@ -262,13 +262,14 @@ func convertBedrockOutputToMessage(output *bedrockruntime.ConverseOutput) messag
 		case *types.ContentBlockMemberText:
 			textParts = append(textParts, b.Value)
 		case *types.ContentBlockMemberToolUse:
-			// Unmarshal document.Interface to get the arguments
-			var args map[string]any
-			if b.Value.Input != nil {
-				_ = b.Value.Input.UnmarshalSmithyDocument(&args)
+			// Keep the document's JSON representation, including large integer IDs.
+			if b.Value.Input == nil || aws.ToString(b.Value.ToolUseId) == "" || aws.ToString(b.Value.Name) == "" {
+				return nil
 			}
-			// Convert args map to JSON string for ToolCall.Arguments
-			argsJSON, _ := json.Marshal(args)
+			argsJSON, err := b.Value.Input.MarshalSmithyDocument()
+			if err != nil || !strings.HasPrefix(strings.TrimSpace(string(argsJSON)), "{") || !json.Valid(argsJSON) {
+				return nil
+			}
 			toolCalls = append(toolCalls, message.ToolCall{
 				ID:        aws.ToString(b.Value.ToolUseId),
 				Name:      aws.ToString(b.Value.Name),

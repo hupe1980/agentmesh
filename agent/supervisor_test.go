@@ -5,11 +5,11 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/hupe1980/agentmesh/message"
-	"github.com/stretchr/testify/require"
-
 	"github.com/hupe1980/agentmesh/graph"
+	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/testutil"
+	"github.com/hupe1980/agentmesh/tool"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewSupervisor_Basic(t *testing.T) {
@@ -77,7 +77,6 @@ func TestNewSupervisor(t *testing.T) {
 		WithWorker("math", "Math expert", worker1),
 		WithWorker("code", "Code expert", worker2),
 		WithInstructions("Custom supervisor prompt"),
-		WithWorkerMaxAttempts(3),
 		WithMaxIterations(15),
 	)
 
@@ -117,16 +116,69 @@ func createMockWorker(expertise string) (*graph.Graph, error) {
 	return NewReAct(mockModel, WithMaxIterations(1))
 }
 
-func TestSupervisorDoesNotRepeatFailedWorker(t *testing.T) {
-	calls := 0
+func TestSupervisorHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fault error
+	}{
+		{"uncertain", tool.ErrOutcomeUnknown},
+		{"denied", graph.ErrApprovalRejected},
+		{"reconcile", graph.ErrReconciliationRequired},
+		{"closed", graph.ErrReviewClosed},
+		{"pause", &graph.InterruptError{PauseID: "child"}},
+		{"deadline", context.DeadlineExceeded},
+		{"ordinary", errors.New("worker failed")},
+		{"preview", tool.ErrInvalidAgentResult},
+		{"literal", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			starts := 0
+			worker, err := graph.New().Node("ship", func(_ context.Context, s graph.Scope) (*graph.Command, error) {
+				starts++
+				s.Stream(message.NewAIMessageChunk("draft"))
+				if tc.name == "preview" {
+					return graph.To(graph.END)
+				}
+				if tc.fault != nil {
+					return graph.Fail(tc.fault)
+				}
+				return graph.Reply(message.NewAIMessageFromText("failed")).End()
+			}, graph.END).Start("ship").Build()
+			require.NoError(t, err)
+			rec := testutil.NewConversationRecorder()
+			model := testutil.NewModelBuilder().WithRecorder(rec).WithToolCalls(message.ToolCall{ID: "one", Name: "handoff_to_ship", Arguments: `{"task":"send"}`}).WithResponse("verify receipt").Build()
+			supervisor, err := NewSupervisor(model, WithWorker("ship", "ship order", worker))
+			require.NoError(t, err)
+			replies, err := graph.Collect(supervisor.Run(t.Context(), []message.Message{message.NewHumanMessageFromText("send")}))
+			require.Equal(t, 1, starts)
+			if tc.fault != nil {
+				require.ErrorIs(t, err, tc.fault)
+				rec.AssertRequestCount(t, 1)
+				return
+			}
+			require.NoError(t, err)
+			rec.AssertRequestCount(t, 2)
+			require.Equal(t, "failed", replies[1].String())
+		})
+	}
+}
+
+func TestSupervisorBatchLimits(t *testing.T) {
+	starts := 0
 	worker, err := graph.New().Node("ship", func(context.Context, graph.Scope) (*graph.Command, error) {
-		calls++
-		return graph.Fail(errors.New("uncertain shipment"))
+		starts++
+		return graph.Reply(message.NewAIMessageFromText("ok")).End()
 	}, graph.END).Start("ship").Build()
 	require.NoError(t, err)
-	model := testutil.NewModelBuilder().WithToolCalls(message.ToolCall{ID: "one", Name: "handoff_to_ship", Arguments: `{"task":"send"}`}).WithResponse("verify receipt").Build()
-	supervisor, err := NewSupervisor(model, WithWorker("ship", "ship order", worker))
+	model := testutil.NewModelBuilder().WithToolCalls(
+		message.ToolCall{ID: "one", Name: "handoff_to_ship", Arguments: `{"task":"send"}`},
+		message.ToolCall{ID: "two", Name: "handoff_to_ship", Arguments: `{"task":"send"}`},
+	).Build()
+	g, err := NewSupervisor(model, WithWorker("ship", "ship order", worker), WithToolBatchLimits(1, 1024))
 	require.NoError(t, err)
-	_, _ = graph.Collect(supervisor.Run(t.Context(), []message.Message{message.NewHumanMessageFromText("send")}))
-	require.Equal(t, 1, calls)
+	_, err = graph.Collect(g.Run(t.Context(), []message.Message{message.NewHumanMessageFromText("send")}))
+	var exceeded *ToolBatchLimitError
+	require.ErrorAs(t, err, &exceeded)
+	require.Equal(t, "calls", exceeded.Dimension)
+	require.Zero(t, starts)
 }

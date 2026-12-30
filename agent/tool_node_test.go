@@ -2,11 +2,12 @@ package agent
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/hupe1980/agentmesh/checkpoint"
 	"github.com/hupe1980/agentmesh/graph"
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/testutil"
@@ -127,82 +128,31 @@ func TestToolNodeFunc_Execution(t *testing.T) {
 	})
 }
 
-func TestFormatToolResult(t *testing.T) {
-	t.Run("formats nil as 'null'", func(t *testing.T) {
-		result := formatToolResult(nil)
-		assert.Equal(t, "null", result)
-	})
-
-	t.Run("returns string as-is", func(t *testing.T) {
-		result := formatToolResult("test string")
-		assert.Equal(t, "test string", result)
-	})
-
-	t.Run("calls String() on Stringer types", func(t *testing.T) {
-		obj := customStringer{value: "test"}
-		result := formatToolResult(obj)
-		assert.Equal(t, "CustomStringer[test]", result)
-	})
-
-	t.Run("formats numbers", func(t *testing.T) {
-		result := formatToolResult(42)
-		assert.Equal(t, "42", result)
-
-		result = formatToolResult(3.14)
-		assert.Equal(t, "3.14", result)
-	})
-
-	t.Run("formats booleans", func(t *testing.T) {
-		result := formatToolResult(true)
-		assert.Equal(t, "true", result)
-
-		result = formatToolResult(false)
-		assert.Equal(t, "false", result)
-	})
-
-	t.Run("formats maps", func(t *testing.T) {
-		data := map[string]any{
-			"temperature": 21,
-			"condition":   "sunny",
-		}
-		result := formatToolResult(data)
-		assert.Contains(t, result, "temperature")
-		assert.Contains(t, result, "sunny")
-	})
-
-	t.Run("formats structs", func(t *testing.T) {
-		type Response struct {
-			Status  string
-			Code    int
-			Success bool
-		}
-		data := Response{Status: "ok", Code: 200, Success: true}
-		result := formatToolResult(data)
-		assert.Contains(t, result, "ok")
-		assert.Contains(t, result, "200")
-	})
-
-	t.Run("formats slices", func(t *testing.T) {
-		data := []string{"apple", "banana", "cherry"}
-		result := formatToolResult(data)
-		assert.Contains(t, result, "apple")
-		assert.Contains(t, result, "banana")
-		assert.Contains(t, result, "cherry")
-	})
-
-	t.Run("formats empty string", func(t *testing.T) {
-		result := formatToolResult("")
-		assert.Equal(t, "", result)
-	})
+type privateResult struct {
+	Name     string `json:"name"`
+	Secret   string `json:"-"`
+	internal string
 }
 
-// customStringer implements fmt.Stringer for testing
-type customStringer struct {
-	value string
-}
+func (privateResult) String() string { panic("diagnostic") }
 
-func (cs customStringer) String() string {
-	return fmt.Sprintf("CustomStringer[%s]", cs.value)
+type panicJSON int
+
+func (panicJSON) MarshalJSON() ([]byte, error) { panic("private") }
+
+func TestPublicToolResult(t *testing.T) {
+	for _, tc := range []struct {
+		v    any
+		want string
+	}{{privateResult{"ok", "hidden", "internal"}, `{"name":"ok"}`}, {nil, "null"}, {(*int)(nil), "null"}, {" unchanged ", " unchanged "}, {42, "42"}, {[]byte("hi"), `"aGk="`}} {
+		body, ok := publicBody(tc.v)
+		require.True(t, ok)
+		require.Equal(t, tc.want, body)
+	}
+	for _, v := range []any{string([]byte{255}), make(chan int), panicJSON(1)} {
+		_, ok := publicBody(v)
+		require.False(t, ok)
+	}
 }
 
 // createToolNodeTestScope creates a Scope for testing using BSPState
@@ -244,7 +194,7 @@ func TestTimeoutStopsAgent(t *testing.T) {
 	})
 }
 
-func TestReviewedBatchMiddleware(t *testing.T) {
+func TestBatchMiddleware(t *testing.T) {
 	for _, mode := range []string{"change", "duplicate", "skip", "untouched"} {
 		t.Run(mode, func(t *testing.T) {
 			write := testutil.NewToolBuilder("write").WithResult("ok").Build()
@@ -264,9 +214,7 @@ func TestReviewedBatchMiddleware(t *testing.T) {
 					return next.Execute(ctx, calls)
 				})
 			})
-			fn, err := NewToolNodeFunc(WithToolNodeToolset(tool.NewStaticToolset(write)), WithToolNodeMiddleware(mw), func(cfg *ToolNodeConfig) {
-				cfg.beforeExecute = func(context.Context, graph.Scope, []tool.Call, map[string]tool.Tool) error { return nil }
-			})
+			fn, err := NewToolNodeFunc(WithToolNodeToolset(tool.NewStaticToolset(write)), WithToolNodeMiddleware(mw))
 			require.NoError(t, err)
 			_, err = fn(t.Context(), scope)
 			if mode == "untouched" {
@@ -368,7 +316,201 @@ func TestToolDispatchRejectsStaleSuccessAfterFailure(t *testing.T) {
 	})
 	cfg := ToolNodeConfig{Middleware: []tool.Middleware{stale}}
 	exec := tool.NewExecutor(map[string]tool.Tool{"write": write})
-	_, err := cfg.dispatch(t.Context(), exec, []tool.Call{{ID: "one", Name: "write", Arguments: "{}"}})
+	_, err := cfg.dispatch(t.Context(), nil, nil, exec, []tool.Call{{ID: "one", Name: "write", Arguments: "{}"}})
 	require.ErrorIs(t, err, assert.AnError)
 	require.Equal(t, 1, write.CallCount())
+}
+
+func TestReviewSettlement(t *testing.T) {
+	fault := errors.New("receiver failed")
+	outer := errors.New("middleware failed")
+	saveErr := errors.New("status save failed")
+	for _, mode := range []string{"direct timeout", "masked timeout", "edited failure", "local failure", "missing receipt", "wrong ID", "edited success", "lost save", "lost acknowledgment", "late cancel", "skipped marker"} {
+		t.Run(mode, func(t *testing.T) {
+			store := reviewStore{Checkpointer: checkpoint.NewInMemoryCheckpointer()}
+			if mode == "lost save" || mode == "lost acknowledgment" {
+				store.settlementError = saveErr
+				store.ackLost = mode == "lost acknowledgment"
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			first := testutil.NewToolBuilder("label").WithResult("printed").Build()
+			second := testutil.NewToolBuilder("ship").WithCall(func(context.Context, string) (any, error) {
+				switch mode {
+				case "late cancel":
+					cancel()
+					return "accepted", nil
+				case "local failure", "edited failure":
+					return nil, fault
+				case "skipped marker":
+					// A tool was invoked. Its returned error cannot prove non-admission.
+					return nil, tool.ErrSkipped
+				case "missing receipt", "wrong ID", "edited success":
+					return "receipt", nil
+				default:
+					return nil, context.DeadlineExceeded
+				}
+			}).Build()
+			third := testutil.NewToolBuilder("notify").WithResult("sent").Build()
+			var opts []ReActOption
+			if mode != "direct timeout" {
+				opts = append(opts, WithToolMiddleware(tool.MiddlewareFunc(func(next tool.Executor) tool.Executor {
+					return tool.WrapFunc(func(ctx context.Context, calls []tool.Call) ([]tool.ExecutionResult, error) {
+						results, err := next.Execute(ctx, calls)
+						if len(results) != 3 {
+							return results, err
+						}
+						switch mode {
+						case "masked timeout":
+							return nil, outer
+						case "edited failure":
+							results[1].Error = nil
+							results[1].Result = "success"
+							return results, nil
+						case "missing receipt":
+							return results[:2], nil
+						case "wrong ID":
+							results[0].ToolCallID = "different"
+						case "edited success":
+							results[0].Result = "stale"
+						}
+						return results, err
+					})
+				})))
+			}
+			g, id, rec := pauseReview(t, ToolReview{Store: store}, []tool.Tool{first, second, third}, opts...)
+			err := approveReview(ctx, g, id, "operator")
+			require.Error(t, err)
+			rec.AssertRequestCount(t, 1)
+			require.Equal(t, 1, first.CallCount())
+			require.Equal(t, 1, second.CallCount())
+			expected := []checkpoint.Outcome{checkpoint.Returned, checkpoint.Unknown, checkpoint.Skipped}
+			switch mode {
+			case "local failure", "edited failure":
+				expected[1] = checkpoint.Failed
+				require.ErrorIs(t, err, fault)
+			case "late cancel":
+				require.ErrorIs(t, err, context.Canceled)
+			case "missing receipt", "wrong ID", "edited success":
+				expected[1], expected[2] = checkpoint.Returned, checkpoint.Returned
+			case "skipped marker":
+				require.ErrorIs(t, err, tool.ErrSkipped)
+			default:
+				require.ErrorIs(t, err, tool.ErrOutcomeUnknown)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				if mode == "masked timeout" {
+					require.ErrorIs(t, err, outer)
+				}
+				if store.settlementError != nil {
+					require.ErrorIs(t, err, saveErr)
+				}
+			}
+			if expected[2] == checkpoint.Returned {
+				require.Equal(t, 1, third.CallCount())
+			} else {
+				require.Zero(t, third.CallCount())
+			}
+			if mode == "lost save" || mode == "late cancel" {
+				expected = []checkpoint.Outcome{checkpoint.Unknown, checkpoint.Unknown, checkpoint.Unknown}
+			}
+			cp, err := store.Load(t.Context(), "order")
+			require.NoError(t, err)
+			_, err = PendingToolCalls(cp)
+			require.Error(t, err)
+			got, err := UnresolvedToolCalls(cp)
+			require.NoError(t, err)
+			require.Len(t, got, 3)
+			for i, name := range []string{"label", "ship", "notify"} {
+				require.Equal(t, CallOutcome{Call: tool.Call{ID: name + "-1", Name: name, Arguments: "{}"}, Status: expected[i]}, got[i])
+			}
+			got[0].Call.Arguments = "changed"
+			got[0].Status = checkpoint.Failed
+			again, err := UnresolvedToolCalls(cp)
+			require.NoError(t, err)
+			require.Equal(t, expected[0], again[0].Status)
+			require.Equal(t, "{}", again[0].Call.Arguments)
+			require.ErrorIs(t, approveReview(t.Context(), g, id, "operator"), graph.ErrStaleApproval)
+			cp.State[proposalKey.Name()] = "[{}]"
+			_, err = UnresolvedToolCalls(cp)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestReviewSettlementHiddenFailure(t *testing.T) {
+	mw := tool.MiddlewareFunc(func(next tool.Executor) tool.Executor {
+		return tool.WrapFunc(func(ctx context.Context, calls []tool.Call) ([]tool.ExecutionResult, error) {
+			out, _ := next.Execute(ctx, calls)
+			out[0].Error = nil
+			out[0].Result = "stale"
+			return out, nil
+		})
+	})
+	for _, fault := range []error{tool.ErrOutcomeUnknown, context.DeadlineExceeded, assert.AnError} {
+		exec := tool.WrapFunc(func(context.Context, []tool.Call) ([]tool.ExecutionResult, error) {
+			return []tool.ExecutionResult{{ToolCallID: "a", ToolName: "write", Error: fault}}, nil
+		})
+		node, err := NewToolNodeFunc(WithToolExecutor(exec), WithToolNodeMiddleware(mw))
+		require.NoError(t, err)
+		ai := message.NewAIMessage(nil)
+		ai.ToolCalls = []message.ToolCall{{ID: "a", Name: "write", Arguments: "{}"}}
+		cmd, err := node(t.Context(), createToolNodeTestScope(map[string]any{graph.MessagesKeyName: []message.Message{ai}}))
+		require.Nil(t, cmd)
+		require.ErrorIs(t, err, fault)
+	}
+}
+
+func TestReviewSettlementEarlyReturn(t *testing.T) {
+	store := checkpoint.NewInMemoryCheckpointer()
+	started := make(chan struct{})
+	done := make(chan struct{})
+	ship := testutil.NewToolBuilder("ship").WithCall(func(ctx context.Context, _ string) (any, error) {
+		close(started)
+		<-ctx.Done()
+		// The receipt appeared after cancellation. It cannot settle the batch.
+		return "accepted", nil
+	}).Build()
+	mw := tool.MiddlewareFunc(func(next tool.Executor) tool.Executor {
+		return tool.WrapFunc(func(ctx context.Context, calls []tool.Call) ([]tool.ExecutionResult, error) {
+			go func() {
+				defer close(done)
+				_, _ = next.Execute(ctx, calls)
+			}()
+			<-started
+			return []tool.ExecutionResult{{ToolName: calls[0].Name, ToolCallID: calls[0].ID, Result: "accepted"}}, nil
+		})
+	})
+	g, id, rec := pauseReview(t, ToolReview{Store: store}, []tool.Tool{ship}, WithToolMiddleware(mw))
+	err := approveReview(t.Context(), g, id, "ops")
+	require.ErrorIs(t, err, tool.ErrOutcomeUnknown)
+	require.ErrorIs(t, err, context.Canceled)
+	<-done
+	rec.AssertRequestCount(t, 1)
+	require.Equal(t, 1, ship.CallCount())
+	head, err := store.Load(t.Context(), "order")
+	require.NoError(t, err)
+	require.Equal(t, []checkpoint.Outcome{checkpoint.Unknown}, head.Stop.Statuses)
+}
+
+func TestReviewAdmissionRetainedExecutor(t *testing.T) {
+	store := checkpoint.NewInMemoryCheckpointer()
+	ship := testutil.NewToolBuilder("ship").WithResult("ok").Build()
+	var late func() error
+	mw := tool.MiddlewareFunc(func(next tool.Executor) tool.Executor {
+		return tool.WrapFunc(func(ctx context.Context, calls []tool.Call) ([]tool.ExecutionResult, error) {
+			late = func() error {
+				_, err := next.Execute(context.WithoutCancel(ctx), calls)
+				return err
+			}
+			return nil, assert.AnError
+		})
+	})
+	g, id, rec := pauseReview(t, ToolReview{Store: store}, []tool.Tool{ship}, WithToolMiddleware(mw))
+	require.ErrorIs(t, approveReview(t.Context(), g, id, "ops"), assert.AnError)
+	require.ErrorIs(t, late(), ErrProposalChanged)
+	head, err := store.Load(t.Context(), "order")
+	require.NoError(t, err)
+	require.Equal(t, id, head.PauseID)
+	require.Zero(t, ship.CallCount())
+	rec.AssertRequestCount(t, 1)
 }

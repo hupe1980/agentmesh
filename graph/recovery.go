@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/hupe1980/agentmesh/checkpoint"
+	"github.com/hupe1980/agentmesh/internal/validate"
 	"github.com/hupe1980/agentmesh/message"
 	"github.com/hupe1980/agentmesh/pregel"
 )
@@ -45,9 +46,18 @@ func validWorkflow(w checkpoint.Workflow) bool {
 }
 
 func (b *Builder) validateRecovery() error {
+	if b.checkpointer != nil {
+		if err := validate.NotNil(b.checkpointer, "graph: checkpoint store"); err != nil {
+			return err
+		}
+	}
 	if (b.checkpointer != nil || b.workflow != (checkpoint.Workflow{})) && !validWorkflow(b.workflow) {
 		return fmt.Errorf("%w: set WithWorkflow(name, revision) before saving runs", ErrIncompatibleCheckpoint)
 	}
+	return b.validateInterrupts()
+}
+
+func (b *Builder) validateInterrupts() error {
 	before, after := make(map[string]bool), make(map[string]bool)
 	inputs := make(map[string]bool)
 	for _, ip := range b.interrupts {
@@ -132,6 +142,19 @@ func validatePosition(cp *checkpoint.Checkpoint, cfg *ExecutorConfig) error {
 	if err := validatePhase(cp); err != nil {
 		return err
 	}
+	if err := validateSavedNodes(cp, cfg); err != nil {
+		return err
+	}
+	if !cp.WaitUntil.IsZero() && (cfg.Checkpoint.Checkpointer == nil || (!cp.Committed && cfg.Interrupt.After[cp.CompletedNodes[0]] != nil)) {
+		return errors.New("graph: invalid wait configuration")
+	}
+	if err := validatePause(cp); err != nil {
+		return err
+	}
+	return validateReviewPosition(cp, cfg.Interrupt)
+}
+
+func validateSavedNodes(cp *checkpoint.Checkpoint, cfg *ExecutorConfig) error {
 	for _, group := range [][]string{cp.PausedNodes, cp.NextNodes, cp.CompletedNodes, cp.AnsweredNodes} {
 		seen := make(map[string]bool, len(group))
 		for _, name := range group {
@@ -144,13 +167,16 @@ func validatePosition(cp *checkpoint.Checkpoint, cfg *ExecutorConfig) error {
 			seen[name] = true
 		}
 	}
-	if err := validatePause(cp); err != nil {
-		return err
-	}
-	return validateReviewPosition(cp, cfg.Interrupt)
+	return nil
 }
 
 func validatePhase(cp *checkpoint.Checkpoint) error {
+	if cp.PendingDecision && len(cp.PausedNodes) == 0 {
+		return errors.New("graph: pending decision without a review")
+	}
+	if cp.Stop != nil {
+		return nil
+	}
 	if !cp.Committed {
 		if cp.Finished || len(cp.CompletedNodes) == 0 {
 			return errors.New("graph: invalid prepared checkpoint")
@@ -172,7 +198,26 @@ func validatePhase(cp *checkpoint.Checkpoint) error {
 	return nil
 }
 
+func validateStoppedPosition(cp *checkpoint.Checkpoint, guards InterruptConfig) error {
+	stop := cp.Stop
+	if cp.Superstep == cp.Turn.StartStep && (stop.Kind != checkpoint.StopDenied || stop.Phase != phaseBefore) {
+		return ErrInvalidTurn
+	}
+	for _, name := range stop.Nodes {
+		if stop.Phase == phaseBefore && guards.Before[name] == nil {
+			return fmt.Errorf("graph: missing stopped before guard %q", name)
+		}
+		if stop.Phase == phaseAfter && (guards.After[name] == nil || !slices.Contains(cp.CompletedNodes, name)) {
+			return fmt.Errorf("graph: invalid stopped after review %q", name)
+		}
+	}
+	return nil
+}
+
 func validateReviewPosition(cp *checkpoint.Checkpoint, guards InterruptConfig) error {
+	if cp.Stop != nil {
+		return validateStoppedPosition(cp, guards)
+	}
 	for _, name := range cp.AnsweredNodes {
 		guard := guards.Before[name]
 		if cp.PauseAfter || len(cp.PausedNodes) == 0 || guard == nil || !guard.input || !slices.Contains(cp.NextNodes, name) || slices.Contains(cp.PausedNodes, name) {

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 
 	"golang.org/x/crypto/pbkdf2"
 )
@@ -129,7 +130,7 @@ func (e localEnvelope) Seal(_ context.Context, data []byte) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"encrypted": true, "algorithm": e.primary.Algorithm(), "payload": base64.StdEncoding.EncodeToString(encrypted)}, nil
+	return e.metadata(base64.StdEncoding.EncodeToString(encrypted)), nil
 }
 
 func (e localEnvelope) Open(_ context.Context, meta map[string]any) ([]byte, error) {
@@ -176,7 +177,10 @@ func (ec *EncryptedCheckpointer) Save(ctx context.Context, cp *Checkpoint) error
 	if meta == nil {
 		return ErrMissingPayload
 	}
-	return ec.base.Save(ctx, &Checkpoint{RunID: cp.RunID, Superstep: cp.Superstep, Timestamp: cp.Timestamp, Metadata: meta, PendingDecision: cp.HasPendingApprovals()})
+	return ec.base.Save(ctx, ec.wrap(cp, meta))
+}
+func (ec *EncryptedCheckpointer) wrap(cp *Checkpoint, meta map[string]any) *Checkpoint {
+	return &Checkpoint{RunID: cp.RunID, Superstep: cp.Superstep, Timestamp: cp.Timestamp, Metadata: meta, PendingDecision: cp.HasPendingApprovals()}
 }
 
 func (ec *EncryptedCheckpointer) decode(ctx context.Context, id string, raw *Checkpoint, err error) (*Checkpoint, error) {
@@ -296,4 +300,34 @@ func NewMultiKeyCheckpointer(base Checkpointer, currentKey []byte, oldKeys ...[]
 		return nil, err
 	}
 	return &MultiKeyCheckpointer{cp}, nil
+}
+
+// CheckSize accounts for a local envelope without using the encryption key or
+// contacting a remote service. Unknown expansion cannot certify a bounded item.
+func (ec *EncryptedCheckpointer) CheckSize(ctx context.Context, cp *Checkpoint) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	base := SizeChecker(ec.base)
+	if base == nil {
+		return nil
+	}
+	env, ok := ec.envelope.(localEnvelope)
+	if !ok {
+		return ErrSizeUnknown
+	}
+	cipher, ok := env.primary.(*AES256GCMEncryptor)
+	if !ok {
+		return ErrSizeUnknown
+	}
+	data, err := json.Marshal(cp)
+	if err != nil {
+		return ErrSizeUnknown
+	}
+	size := len(data) + cipher.gcm.NonceSize() + cipher.gcm.Overhead()
+	// Every base64 character occupies one unescaped JSON byte.
+	return base.CheckSize(ctx, ec.wrap(cp, env.metadata(strings.Repeat("A", base64.StdEncoding.EncodedLen(size)))))
+}
+func (e localEnvelope) metadata(payload string) map[string]any {
+	return map[string]any{"encrypted": true, "algorithm": e.primary.Algorithm(), "payload": payload}
 }

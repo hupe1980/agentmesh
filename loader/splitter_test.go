@@ -6,10 +6,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRecursiveCharacterSplitter_Basic(t *testing.T) {
+func TestCharacterSplitter_Basic(t *testing.T) {
 	t.Parallel()
 
-	splitter := NewRecursiveCharacterSplitter(50, 10)
+	splitter := NewCharacterSplitter(50, 10)
 
 	doc := Document{
 		Content: "This is a test document.\n\nIt has multiple paragraphs.\n\nEach paragraph should be split appropriately.",
@@ -23,15 +23,15 @@ func TestRecursiveCharacterSplitter_Basic(t *testing.T) {
 	// Verify metadata is preserved and enhanced
 	for i, chunk := range chunks {
 		require.Equal(t, "test", chunk.Source)
-		require.Equal(t, i, chunk.Metadata["chunk_index"])
+		require.Equal(t, int64(i), chunk.Metadata["chunk_index"])
 		require.NotEmpty(t, chunk.Content)
 	}
 }
 
-func TestRecursiveCharacterSplitter_SmallDoc(t *testing.T) {
+func TestCharacterSplitter_SmallDoc(t *testing.T) {
 	t.Parallel()
 
-	splitter := NewRecursiveCharacterSplitter(1000, 100)
+	splitter := NewCharacterSplitter(1000, 100)
 
 	doc := Document{
 		Content: "Short document",
@@ -44,10 +44,10 @@ func TestRecursiveCharacterSplitter_SmallDoc(t *testing.T) {
 	require.Equal(t, "Short document", chunks[0].Content)
 }
 
-func TestRecursiveCharacterSplitter_EmptyDoc(t *testing.T) {
+func TestCharacterSplitter_EmptyDoc(t *testing.T) {
 	t.Parallel()
 
-	splitter := NewRecursiveCharacterSplitter(100, 10)
+	splitter := NewCharacterSplitter(100, 10)
 
 	doc := Document{
 		Content: "",
@@ -59,10 +59,10 @@ func TestRecursiveCharacterSplitter_EmptyDoc(t *testing.T) {
 	require.Empty(t, chunks)
 }
 
-func TestRecursiveCharacterSplitter_SplitDocuments(t *testing.T) {
+func TestCharacterSplitter_SplitDocuments(t *testing.T) {
 	t.Parallel()
 
-	splitter := NewRecursiveCharacterSplitter(50, 0)
+	splitter := NewCharacterSplitter(50, 0)
 
 	docs := []Document{
 		{Content: "First document content", Source: "doc1"},
@@ -74,10 +74,10 @@ func TestRecursiveCharacterSplitter_SplitDocuments(t *testing.T) {
 	require.NotEmpty(t, chunks)
 }
 
-func TestRecursiveCharacterSplitter_CustomSeparators(t *testing.T) {
+func TestCharacterSplitter_CustomSeparators(t *testing.T) {
 	t.Parallel()
 
-	splitter := NewRecursiveCharacterSplitter(100, 0, WithSeparators([]string{".", " ", ""}))
+	splitter := NewCharacterSplitter(100, 0, WithSeparators([]string{".", " ", ""}))
 
 	doc := Document{
 		Content: "First sentence. Second sentence. Third sentence.",
@@ -137,4 +137,25 @@ func TestTokenSplitter_SplitDocuments(t *testing.T) {
 	chunks, err := splitter.SplitDocuments(docs)
 	require.NoError(t, err)
 	require.NotEmpty(t, chunks)
+}
+
+func TestSplitterBoundaries(t *testing.T) {
+	for _, s := range []Splitter{NewCharacterSplitter(4, 4), NewCharacterSplitter(0, 0), NewTokenSplitter(1, 1), NewTokenSplitter(-1, 0), NewTokenSplitter(3, -1)} {
+		_, err := s.Split(NewDocument("One two three"))
+		require.Error(t, err)
+	}
+	text := "a 🌙xyz.WXYZ! abc"
+	parts, err := NewCharacterSplitter(5, 2).Split(NewDocument(text))
+	require.NoError(t, err)
+	var built []rune
+	for i, p := range parts {
+		runes := []rune(p.Content)
+		require.LessOrEqual(t, len(runes), 5)
+		if i > 0 {
+			require.Equal(t, built[len(built)-2:], runes[:2])
+			runes = runes[2:]
+		}
+		built = append(built, runes...)
+	}
+	require.Equal(t, text, string(built))
 }

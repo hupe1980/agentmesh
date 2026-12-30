@@ -216,6 +216,16 @@ func (w *WASMTool) Call(ctx context.Context, argsJSON string) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	result, err := w.invoke(ctx, argsJSON)
+	// Guest cancellation can surface as a runtime exit error at any ABI
+	// boundary, including allocation or result extraction.
+	if done := ctx.Err(); done != nil {
+		return nil, errors.Join(done, err)
+	}
+	return result, err
+}
+
+func (w *WASMTool) invoke(ctx context.Context, argsJSON string) (any, error) {
 	if int64(len(argsJSON)) > w.policy.MaxMemory {
 		return nil, fmt.Errorf("input exceeds guest memory limit")
 	}
@@ -242,9 +252,6 @@ func (w *WASMTool) Call(ctx context.Context, argsJSON string) (any, error) {
 	// Call execute(inputPtr, inputLen) - stores result in globals
 	_, err = executeFunc.Call(ctx, uint64(inputPtr), uint64(inputLen))
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		return nil, fmt.Errorf("wasm execution failed: %w", err)
 	}
 

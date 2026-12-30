@@ -1,5 +1,11 @@
 // AgentMesh Visualization UI
 
+const reviewOutcomes = {
+    review_denied: 'denied',
+    reconciliation_required: 'reconciliation_required',
+    review_closed: 'closed'
+};
+
 class VizApp {
     constructor() {
         this.ws = null;
@@ -51,13 +57,14 @@ class VizApp {
         this.ws.onopen = () => {
             console.log('WebSocket connected');
             this.updateConnectionStatus('connected');
-            this.showToast('Connected to server', 'success');
+            if (this.currentRunID) {
+                this.loadRunDetails(this.currentRunID);
+            }
         };
         
         this.ws.onclose = () => {
             console.log('WebSocket disconnected');
             this.updateConnectionStatus('disconnected');
-            this.showToast('Disconnected from server', 'error');
             
             // Attempt reconnection after 3 seconds
             setTimeout(() => this.connectWebSocket(), 3000);
@@ -155,8 +162,11 @@ class VizApp {
     async loadRuns() {
         try {
             const data = await this.fetchAPI('/api/runs');
-            const runs = data.runs || [];
-            this.renderRunsList(runs);
+            this.runs = new Map((data.runs || []).map(run => [run.id, run]));
+            this.renderRunsList();
+            if (this.runs.has(this.currentRunID)) {
+                await this.loadRunDetails(this.currentRunID);
+            }
         } catch (error) {
             console.error('Failed to load runs:', error);
         }
@@ -164,14 +174,11 @@ class VizApp {
     
     async loadRunDetails(runID) {
         try {
-            const [run, eventsData] = await Promise.all([
-                this.fetchAPI(`/api/runs/${encodeURIComponent(runID)}`),
-                this.fetchAPI(`/api/runs/${encodeURIComponent(runID)}/events`)
-            ]);
-            
-            this.currentRunID = runID;
-            // Handle both array and {events: []} format
-            this.events = Array.isArray(eventsData) ? eventsData : (eventsData.events || []);
+            // The run snapshot already contains its retained events.
+            const run = await this.fetchAPI(`/api/runs/${encodeURIComponent(runID)}`);
+            if (this.currentRunID !== runID) return;
+            this.runs.set(runID, run);
+            this.events = run.events || [];
             
             this.renderRunDetails(run);
             this.renderEvents(this.events);
@@ -400,11 +407,28 @@ class VizApp {
     }
     
     // Rendering
-    renderRunsList(runs) {
+    statusLabel(run) {
+        if (run.status === 'waiting') return 'Waiting for deadline';
+        if (run.status === 'paused' && run.review?.durable) return 'Awaiting review';
+        if (run.status === 'reconciliation_required') return 'Reconciliation required';
+        if (run.status === 'closed') return 'Review closed';
+        return run.status.charAt(0).toUpperCase() + run.status.slice(1);
+    }
+
+    renderRunsList() {
+        const status = document.getElementById('status-filter').value;
+        const query = document.getElementById('filter-runs').value.toLowerCase();
+        const runs = [...this.runs.values()].filter(run =>
+            (!status || run.status === status) &&
+            (!query || run.id.toLowerCase().includes(query) || run.graph_id?.toLowerCase().includes(query))
+        );
         const container = document.getElementById('runs-list');
         
-        // Ensure runs is an array
-        if (!Array.isArray(runs) || runs.length === 0) {
+        if (runs.length === 0 && this.runs.size) {
+            container.innerHTML = '<div class="empty-state">No matching runs</div>';
+            return;
+        }
+        if (runs.length === 0) {
             container.innerHTML = `
                 <div class="empty-state">
                     <p>No runs found</p>
@@ -419,7 +443,7 @@ class VizApp {
                     data-run-id="${this.escapeHtml(run.id)}">
                 <div class="run-item-header">
                     <div class="run-item-id">${this.escapeHtml(this.truncateID(run.id))}</div>
-                    <span class="badge ${this.escapeHtml(run.status)}">${this.escapeHtml(run.status)}</span>
+                    <span class="badge ${this.escapeHtml(run.status)}">${this.escapeHtml(this.statusLabel(run))}</span>
                 </div>
                 <div class="run-item-meta">
                     ${this.formatTime(run.start_time)}
@@ -439,28 +463,22 @@ class VizApp {
         document.getElementById('detail-graph-id').textContent = run.graph_id || 'N/A';
         
         const statusBadge = document.getElementById('detail-status');
-        statusBadge.innerHTML = `<span class="badge ${this.escapeHtml(run.status)}">${this.escapeHtml(run.status)}</span>`;
-        
+        const label = this.statusLabel(run);
+        if (statusBadge.textContent !== label) {
+            const badge = document.createElement('span');
+            badge.className = 'badge ' + run.status;
+            badge.textContent = label;
+            statusBadge.replaceChildren(badge);
+        }
         document.getElementById('detail-start-time').textContent = this.formatTime(run.start_time);
-        
-        // Calculate duration if we have start and end times
-        let duration = 0;
-        if (run.start_time && run.end_time) {
-            const start = new Date(run.start_time);
-            const end = new Date(run.end_time);
-            duration = (end - start) / 1000;
-        }
-        document.getElementById('detail-duration').textContent = this.formatDuration(duration);
-        document.getElementById('detail-event-count').textContent = run.events ? run.events.length : 0;
-        
-        const review = run.status === 'paused' && run.review;
-        if (review) {
-            statusBadge.append(review.durable ? ' Awaiting host review' : ' Interrupted without a checkpoint');
-        }
+        const elapsed = new Date(run.end_time) - new Date(run.start_time);
+        document.getElementById('detail-duration').textContent = run.end_time
+            ? this.formatDuration(elapsed * 1e6) : '—';
+        document.getElementById('detail-event-count').textContent = run.events?.length || 0;
         if (run.truncated) {
             document.getElementById('detail-event-count').append(' retained · earlier events unavailable');
         }
-        this.updateControlButtons(run.status, review);
+        this.updateControlButtons(run.status, run.review);
     }
     
     renderEvents(events) {
@@ -509,6 +527,11 @@ class VizApp {
             if (event.type === 'interrupt' && metadata) {
                 details.push(`${metadata.pending} pending · ${metadata.phase} execution`);
                 details.push(metadata.durable ? 'Checkpoint saved' : 'No checkpoint');
+            }
+            if (Object.hasOwn(reviewOutcomes, event.type) && metadata?.count) {
+                const unit = event.type === 'review_denied' ? 'node' : 'call';
+                details.push(`${metadata.count} ${unit}${metadata.count === 1 ? '' : 's'}`);
+                if (metadata.phase) details.push(`Reviewed ${metadata.phase} execution`);
             }
             if (event.payload.model_name) {
                 details.push(`Model: ${event.payload.model_name}`);
@@ -659,8 +682,8 @@ class VizApp {
         container.innerHTML = tests.map(test => `
             <div class="test-card">
                 <div class="test-card-header">
-                    <span class="test-name">${this.escapeHtml(test.name)}</span>
-                    <span class="test-status ${this.escapeHtml(test.status)}">${this.escapeHtml(test.status)}</span>
+                    <span class="test-name">${this.escapeHtml(test.name || test.id)}</span>
+                    <span class="test-status">${test.tests.length} cases</span>
                 </div>
                 <div class="text-muted" style="margin-bottom: 12px;">
                     ${this.escapeHtml(test.description || 'No description')}
@@ -683,37 +706,37 @@ class VizApp {
         
         this.events.push(event);
         this.renderEvents(this.events);
+
+        const run = this.runs.get(event.run_id);
+        if (run && Object.hasOwn(reviewOutcomes, event.type)) {
+            this.handleRunStatus({
+                ...run,
+                events: this.events,
+                status: reviewOutcomes[event.type],
+                review: null,
+                end_time: event.type === 'reconciliation_required' ? null : event.timestamp
+            });
+        }
     }
-    
+
     handleRunStatus(run) {
-        console.log('Run status update:', run.id, run.status);
-        
+        const previous = this.runs.get(run.id);
+        this.runs.set(run.id, run);
+        if (previous?.status === run.status && !!previous?.review === !!run.review) return;
+        this.renderRunsList();
         if (this.currentRunID === run.id) {
-            // Update the current run details
             this.renderRunDetails(run);
-            
-            // If run just completed, reload analytics
-            if (run.status === 'completed' || run.status === 'failed') {
-                this.loadAnalytics(run.id);
-            }
-        }
-        
-        // Update the specific run in the list without full reload
-        const runElement = document.querySelector(`[data-run-id="${CSS.escape(run.id)}"]`);
-        if (runElement) {
-            const badge = runElement.querySelector('.badge');
-            if (badge) {
-                badge.className = `badge ${this.escapeHtml(run.status)}`;
-                badge.textContent = run.status;
-            }
+            this.loadAnalytics(run.id);
+            this.loadStateContent(run.id, 'current');
         }
     }
-    
+
     selectRun(runID) {
         if (this.currentRunID) {
             this.unsubscribeFromRun(this.currentRunID);
         }
         
+        this.currentRunID = runID;
         this.loadRunDetails(runID);
         
         // Update active state in list
@@ -727,9 +750,35 @@ class VizApp {
         const resumeBtn = document.getElementById('btn-resume');
         const stopBtn = document.getElementById('btn-stop');
         
+        let note = '';
+        switch (status) {
+            case 'waiting':
+                note = 'The host scheduler resumes this job at the saved deadline.';
+                break;
+            case 'paused':
+                if (review) {
+                    note = review.durable
+                        ? 'The host application handles this review.'
+                        : 'Execution paused without a saved checkpoint.';
+                }
+                break;
+            case 'denied':
+                note = 'Execution stopped here. Earlier actions still stand.';
+                break;
+            case 'reconciliation_required':
+                note = 'Check receipts with the receiving service before closing the case in the host application.';
+                break;
+            case 'closed':
+                note = 'The host closed this case. Execution remains stopped.';
+                break;
+        }
+        const explanation = document.getElementById('review-note');
+        explanation.textContent = note;
+        explanation.classList.toggle('hidden', !note);
+        document.querySelector('.controls-panel').classList.toggle('hidden', !!note);
         pauseBtn.disabled = status !== 'running';
         resumeBtn.disabled = !!review || status !== 'paused';
-        stopBtn.disabled = !!review || status === 'completed' || status === 'failed';
+        stopBtn.disabled = !!review || !['running', 'paused'].includes(status);
     }
     
     async controlRun(action) {
@@ -749,14 +798,15 @@ class VizApp {
     
     async runTest(testID) {
         try {
-            await this.fetchAPI(`/api/tests/${encodeURIComponent(testID)}/run`, {
-                method: 'POST'
+            const report = await this.fetchAPI(`/api/tests/${encodeURIComponent(testID)}/run`, {
+                method: 'POST',
+                body: JSON.stringify({})
             });
-            
-            this.showToast('Test started', 'success');
-            this.loadTests();
+            const success = report.total_tests > 0 && report.passed === report.total_tests;
+            this.showToast(`${report.passed}/${report.total_tests} passed`, success ? 'success' : 'error');
         } catch (error) {
             console.error('Failed to run test:', error);
+            this.showToast('Suite execution failed', 'error');
         }
     }
     
@@ -806,6 +856,9 @@ class VizApp {
             this.loadRuns();
         });
         
+        document.getElementById('filter-runs').addEventListener('input', () => this.renderRunsList());
+        document.getElementById('status-filter').addEventListener('change', () => this.renderRunsList());
+
         // Event filters
         document.getElementById('filter-events').addEventListener('input', () => {
             this.renderEvents(this.events);
@@ -835,10 +888,6 @@ class VizApp {
         
         document.getElementById('btn-stop').addEventListener('click', () => {
             this.controlRun('stop');
-        });
-        
-        document.getElementById('btn-restart').addEventListener('click', () => {
-            this.controlRun('restart');
         });
         
         // State controls
@@ -930,7 +979,10 @@ class VizApp {
             step_end: '⏹️',
             state_update: '💾',
             checkpoint: '📍',
-            interrupt: '⏸️'
+            interrupt: '⏸️',
+            review_denied: '⊘',
+            reconciliation_required: '⚠',
+            review_closed: '▣'
         };
         return icons[type] || '📝';
     }

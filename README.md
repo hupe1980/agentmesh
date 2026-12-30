@@ -11,7 +11,7 @@ checkpoint lets another process resume the same job with its remaining steps.
 Use Go 1.26.10 or later. The first run downloads Go modules. The example runs locally without an API key.
 
 ```sh
-go run github.com/hupe1980/agentmesh/examples/quickstart@v0.2.0
+go run github.com/hupe1980/agentmesh/examples/quickstart@v0.3.0
 ```
 
 ```text
@@ -70,15 +70,27 @@ func main() {
 }
 ```
 
-In another Go module, install with `go get github.com/hupe1980/agentmesh/agent@v0.2.0`.
+In another Go module, install with `go get github.com/hupe1980/agentmesh/agent@v0.3.0`.
 See [basic_agent](examples/basic_agent/) for a provider-backed version. Keep keys in the host environment.
+
+## Compare two policies offline
+
+[Try the interactive comparison](https://hupe1980.github.io/agentmesh/returns.html) or generate it locally and open `comparison.html`.
+
+```sh
+go run github.com/hupe1980/agentmesh/examples/compare_policies@v0.3.0 > comparison.html
+```
+
+Switch from mail to in-store return. The highlighted clause and the affected order line change together. Go rules calculate eligibility. A scripted model selects the wording. [See the code](examples/compare_policies/).
 
 ## Choose a starting point
 
-Run the [reviewed tool example](examples/reviewed_tools/) without a checkout.
+Run these offline examples from the repository root.
 
 ```sh
-go run github.com/hupe1980/agentmesh/examples/reviewed_tools@v0.2.0
+go run ./examples/reviewed_tools reconcile
+go run ./examples/rag_sources
+go run ./examples/evaluate_draft
 ```
 
 | Goal | Start here | What to watch |
@@ -89,11 +101,20 @@ go run github.com/hupe1980/agentmesh/examples/reviewed_tools@v0.2.0
 | Pause before an effect | [Approval](examples/human_approval/) | Pass the original `PauseID` with each decision. Authorize the reviewer in your host |
 | Ask for a missing value | [Human input](examples/human_pause/) | Declare the answer key with `WithInputKey` |
 | Reopen a workflow | [SQLite restart test](integration_test/durable_test.go) | Keep the workflow name and revision compatible |
-| Recover an external action | [Process exit test](integration_test/process_recovery_test.go) | Compare request attempts with distinct shipments after a crash |
+| Diagnose a lost response | [SQLite recovery](examples/recovery/) | Inspect the job, match the receiver’s receipt and close the case without sending again |
+| Check a draft | [Evaluate text](examples/evaluate_draft/) | Check the committed reply without invoking the worker again |
 | Validate a final answer | [Structured output](examples/structured_output/) | A response tool must be the only call in its turn |
 | Keep conversation history | [Conversation](examples/conversational_agent/) | Send only new human messages. Authorize the session before each turn |
 | Reuse text responses | [Middleware](examples/middleware/) | Partition by caller, model and policy revision. Choose a capacity |
 | Add retrieval | [RAG](examples/basic_rag/) | Bound passage count and bytes. Use strict mode to require evidence |
+| Extract form fields | [Field review](examples/field_review/) | Inspect exact candidates, conflicting offers and unanswered fields |
+| Index a revision | [Document loader](examples/document_loader/) | Reopen Vecgo and map an excerpt to the original source bytes |
+| Choose a smaller tool set | [Tool bundles](examples/tool_bundles/) | Keep every required operation together and recheck permission |
+| Highlight an exact excerpt | [Source quotes](examples/source_quotes/) | Locate the original UTF-8 bytes in a Vecgo passage |
+| Process a list | [Map items](examples/map_items/) | Keep input order with a fixed number of workers |
+| Schedule a follow-up | [Wait on SQLite](examples/scheduled_followup/) | Reopen a saved job and resume at its deadline |
+| Repair missing history | [Recover a turn](examples/recover_turn/) | Confirm the write before retrying the append |
+| Inspect model evidence | [Answer with sources](examples/rag_sources/) | Source numbers identify passages in the prompt. Verify claims separately |
 | Search local vectors | [Vecgo](examples/vecgo/) | Use one owner per directory and pass a namespace on every operation |
 
 ## Execution contract
@@ -110,8 +131,12 @@ go run github.com/hupe1980/agentmesh/examples/reviewed_tools@v0.2.0
 - For shared stores, select the namespace from authorized application state.
   Use the same namespace for writes, queries and deletes. The empty namespace
   is its own partition. See the [backend guide](https://hupe1980.github.io/agentmesh/docs/vectorstore/).
-- Supervisors attempt each handoff once by default. Give workers that can safely
-  repeat an explicit budget with `agent.WithWorkerMaxAttempts(n)`.
+- Supervisors invoke a worker once per handoff and require a committed text answer.
+  A model can still request another handoff.
+- ReAct and supervisor tool batches default to 32 calls and 64 KiB of IDs, names and arguments.
+  Set both limits with `agent.WithToolBatchLimits`. Use `ToolReview.ValidateBatch` for group rules.
+  Tool result bodies have a separate 64 KiB group limit. Return only public text or JSON.
+- Keep incompatible checkpoint formats in separate stores. See the [upgrade notes](CHANGELOG.md#breaking-changes) before opening existing jobs.
 - Assign a fresh run ID and one writer per job. Save a separate business key
   and request before calling an external service. If the result is uncertain,
   check the service receipt before retrying. See the [recovery guide](https://hupe1980.github.io/agentmesh/docs/checkpointing/).

@@ -9,19 +9,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hupe1980/agentmesh/message"
 )
 
 const (
 	// stabilityStatusStable represents a stable test result
 	stabilityStatusStable = "stable"
 
-	// defaultTestPollingInterval is how often the test runner checks for completion.
-	// 100ms provides good responsiveness for test execution monitoring while keeping
-	// overhead low.
-	defaultTestPollingInterval = 100 * time.Millisecond
-
-	// defaultTestTimeout is the maximum time to wait for a test execution to complete.
-	// 30 seconds is generous for typical graph executions while preventing indefinite hangs.
 	defaultTestTimeout = 30 * time.Second
 )
 
@@ -156,27 +150,20 @@ func (tr *TestRunner) runSequential(ctx context.Context, suite *TestSuite, tests
 func (tr *TestRunner) runParallel(ctx context.Context, suite *TestSuite, tests []TestCase, req TestRunRequest) []TestRun {
 	results := make([]TestRun, len(tests))
 	var wg sync.WaitGroup
-
-	sem := make(chan struct{}, req.Parallel)
-
-	for i, test := range tests {
-		wg.Add(1)
-		go func(idx int, tc TestCase) {
-			defer wg.Done()
-
-			sem <- struct{}{}        // Acquire
-			defer func() { <-sem }() // Release
-
-			result := tr.runTest(ctx, suite, tc, req.UpdateGolden)
-			results[idx] = result
-
-			// Update history
-			tr.updateHistory(suite.ID, tc.Name, result)
-		}(i, test)
+	jobs := make(chan int)
+	for range min(len(tests), req.Parallel) {
+		wg.Go(func() {
+			for i := range jobs {
+				results[i] = tr.runTest(ctx, suite, tests[i], req.UpdateGolden)
+				tr.updateHistory(suite.ID, tests[i].Name, results[i])
+			}
+		})
 	}
-
+	for i := range tests {
+		jobs <- i
+	}
+	close(jobs)
 	wg.Wait()
-
 	return results
 }
 
@@ -196,41 +183,31 @@ func (tr *TestRunner) runTest(ctx context.Context, suite *TestSuite, test TestCa
 		Tags:      test.Tags,
 	}
 
-	// Apply timeout if specified
-	testCtx := ctx
-	if test.Timeout > 0 {
-		var cancel context.CancelFunc
-		testCtx, cancel = context.WithTimeout(ctx, test.Timeout)
-		defer cancel()
+	timeout := test.Timeout
+	if timeout <= 0 {
+		timeout = defaultTestTimeout
 	}
-
-	// Execute graph
-	graphRunID, err := tr.server.ExecuteGraph(testCtx, suite.GraphID, test.Input)
-	if err != nil {
-		result.Status = TestStatusError
-		result.ErrorMsg = fmt.Sprintf("Failed to execute graph: %v", err)
-		result.EndTime = time.Now()
-		result.Duration = time.Since(startTime)
-		return result
+	testCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	id, run, err := tr.server.prepareRun(testCtx, suite.GraphID, test.Input)
+	result.RunID = id
+	var last any
+	if err == nil {
+		last, err = run()
 	}
-
-	result.RunID = graphRunID
-
-	// Wait for execution to complete
-	actualOutput, execErr := tr.waitForCompletion(testCtx, graphRunID)
-
 	result.EndTime = time.Now()
 	result.Duration = time.Since(startTime)
-	result.Actual = actualOutput
-
-	if execErr != nil {
+	if err != nil {
 		result.Status = TestStatusError
-		result.ErrorMsg = fmt.Sprintf("Graph execution error: %v", execErr)
+		result.ErrorMsg = "graph execution " + string(attemptStatus(err))
 		return result
 	}
-
-	// Get execution metrics
-	result.TokensUsed, result.CostUSD = tr.getExecutionMetrics(graphRunID)
+	actualOutput := testOutput(last)
+	result.Actual = actualOutput
+	result.TokensUsed, result.CostUSD = tr.getExecutionMetrics(id)
+	tr.mu.RLock()
+	golden := tr.goldenManager
+	tr.mu.RUnlock()
 
 	// Determine expected output source
 	var diffs []Diff
@@ -239,11 +216,11 @@ func (tr *TestRunner) runTest(ctx context.Context, suite *TestSuite, test TestCa
 	case test.Expected != nil:
 		// Use inline expected output
 		diffs = tr.compareOutputs(test.Expected, actualOutput)
-	case test.GoldenFile != "" || tr.goldenManager.Exists(suite.ID, test.Name):
+	case test.GoldenFile != "" || golden.Exists(suite.ID, test.Name):
 		// Use golden file comparison
 		if updateGolden {
 			// Update golden file mode
-			if err := tr.goldenManager.Save(suite.ID, test.Name, actualOutput); err != nil {
+			if err := golden.Save(suite.ID, test.Name, actualOutput); err != nil {
 				result.Status = TestStatusError
 				result.ErrorMsg = fmt.Sprintf("Failed to update golden file: %v", err)
 				return result
@@ -254,15 +231,15 @@ func (tr *TestRunner) runTest(ctx context.Context, suite *TestSuite, test TestCa
 		}
 
 		// Load and compare with golden file
-		golden, err := tr.goldenManager.Load(suite.ID, test.Name)
+		expected, err := golden.Load(suite.ID, test.Name)
 		if err != nil {
 			result.Status = TestStatusError
 			result.ErrorMsg = fmt.Sprintf("Failed to load golden file: %v", err)
 			return result
 		}
 
-		result.Expected = golden
-		diffs = tr.compareOutputs(golden, actualOutput)
+		result.Expected = expected
+		diffs = tr.compareOutputs(expected, actualOutput)
 	default:
 		// No expected output, just check it ran successfully
 		result.Status = TestStatusPassed
@@ -280,50 +257,18 @@ func (tr *TestRunner) runTest(ctx context.Context, suite *TestSuite, test TestCa
 	return result
 }
 
-// waitForCompletion waits for graph execution to complete and returns output.
-func (tr *TestRunner) waitForCompletion(ctx context.Context, runID string) (map[string]any, error) {
-	ticker := time.NewTicker(defaultTestPollingInterval)
-	defer ticker.Stop()
-
-	timeout := time.After(defaultTestTimeout)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-timeout:
-			return nil, ErrExecutionTimeout
-		case <-ticker.C:
-			// Check if run is complete
-			tr.server.mu.RLock()
-			_, active := tr.server.activeRuns[runID]
-			tr.server.mu.RUnlock()
-
-			if !active {
-				// Run completed, get final output
-				output := tr.getFinalOutput(runID)
-				return output, nil
-			}
-		}
+// Compare the completed iterator value even if the event ring has wrapped.
+func testOutput(last any) map[string]any {
+	switch v := last.(type) {
+	case map[string]any:
+		return v
+	case message.Message:
+		return map[string]any{"content": v.String()}
+	case nil:
+		return map[string]any{}
+	default:
+		return map[string]any{"result": v}
 	}
-}
-
-// getFinalOutput retrieves the final output from a completed run.
-func (tr *TestRunner) getFinalOutput(runID string) map[string]any {
-	// Get events and extract final state
-	events, _ := tr.server.eventStore.GetEvents(runID, 0)
-
-	// Find the last state update or graph complete event
-	for i := len(events) - 1; i >= 0; i-- {
-		event := events[i]
-		if event.Type == EventGraphComplete || event.Type == EventStateUpdate {
-			if event.Payload.StateAfter != nil {
-				return event.Payload.StateAfter
-			}
-		}
-	}
-
-	return make(map[string]any)
 }
 
 // getExecutionMetrics retrieves token usage and cost from execution.

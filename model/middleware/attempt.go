@@ -33,7 +33,7 @@ func runAttempt(ctx context.Context, next model.Executor, req *model.Request, yi
 		}
 		if resp == nil || resp.Message == nil || a.final != nil {
 			cancel()
-			return attempt{visible: a.visible, err: model.ErrNoResponse}
+			return attempt{visible: a.visible, err: &model.IncompleteResponseError{Kind: model.IncompletePartial}}
 		}
 		if !resp.Partial {
 			a.final = resp
@@ -50,7 +50,7 @@ func runAttempt(ctx context.Context, next model.Executor, req *model.Request, yi
 	if err := ctx.Err(); err != nil {
 		a.err = err
 	} else if a.final == nil {
-		a.err = model.ErrNoResponse
+		a.err = &model.IncompleteResponseError{Kind: model.IncompletePartial}
 	}
 	return a
 }

@@ -12,8 +12,8 @@ import (
 //
 // Example:
 //
-//	builder.WithNodeMiddleware(graphmw.RecoveryMiddleware(func(node string, recovered any) {
-//	    logger.Error("panic recovered", "node", node, "panic", recovered)
+//	builder.WithNodeMiddleware(graphmw.RecoveryMiddleware(func(node string, _ any) {
+//	    logger.Error("panic recovered", "node", node)
 //	}))
 func RecoveryMiddleware(onPanic func(nodeName string, recovered any)) graph.NodeMiddleware {
 	return func(next graph.NodeFunc) graph.NodeFunc {

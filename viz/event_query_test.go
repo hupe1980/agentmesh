@@ -1,10 +1,18 @@
 package viz
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/hupe1980/agentmesh/checkpoint"
+	"github.com/hupe1980/agentmesh/event"
+	"github.com/hupe1980/agentmesh/graph"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -37,6 +45,156 @@ func TestEventStore_Query_ByType(t *testing.T) {
 	// Verify correct events returned
 	for _, event := range results {
 		assert.Equal(t, EventNodeStart, event.Type)
+	}
+}
+
+type failingDenialStore struct {
+	checkpoint.Checkpointer
+	err error
+}
+
+func (s *failingDenialStore) Save(ctx context.Context, cp *checkpoint.Checkpoint) error {
+	if s.err != nil {
+		return s.err
+	}
+	return s.Checkpointer.Save(ctx, cp)
+}
+
+func TestDeniedEvent(t *testing.T) {
+	for _, capacity := range []int{0, 16} {
+		t.Run(fmt.Sprint(capacity), func(t *testing.T) {
+			const id, reviewer = "job", "private-reviewer"
+			s, err := NewServer(Config{})
+			require.NoError(t, err)
+			s.eventStore = NewEventStore(capacity)
+			ctx := NewGraphEventHandler(s, id).SubscribeToGraph(t.Context())
+			var confirmations []event.Event
+			event.BusFromContext(ctx).Subscribe(event.HandlerFunc(func(_ context.Context, e event.Event) error {
+				confirmations = append(confirmations, e)
+				return nil
+			}), event.EventReviewDenied, event.EventGraphComplete)
+			store := &failingDenialStore{Checkpointer: checkpoint.NewInMemoryCheckpointer()}
+			effects := 0
+			g, err := graph.New().Node("ship", func(context.Context, graph.Scope) (*graph.Command, error) {
+				effects++
+				return graph.To(graph.END)
+			}, graph.END).Start("ship").InterruptAfter("ship").WithWorkflow("denial", 1).WithCheckpointer(store, id).Build()
+			require.NoError(t, err)
+			_, err = graph.Collect(g.Run(ctx, nil))
+			var pause *graph.InterruptError
+			require.ErrorAs(t, err, &pause)
+			store.err = errors.New("write failed")
+			require.ErrorIs(t, g.Reject(ctx, id, pause.PauseID, reviewer), store.err)
+			require.Empty(t, confirmations)
+			run, err := s.eventStore.GetRun(id)
+			require.NoError(t, err)
+			require.Equal(t, StatusPaused, run.Status)
+			store.err = nil
+			require.NoError(t, g.Reject(ctx, id, pause.PauseID, reviewer))
+			require.ErrorIs(t, g.Reject(ctx, id, pause.PauseID, reviewer), graph.ErrStaleApproval)
+			require.Equal(t, 1, effects)
+			require.Len(t, confirmations, 1)
+			result := confirmations[0]
+			require.Equal(t, event.EventReviewDenied, result.Type)
+			require.Equal(t, id, result.RunID)
+			require.Equal(t, map[string]any{"phase": "after", "count": 1}, result.Data)
+			require.Empty(t, result.Node)
+			require.Empty(t, result.Error)
+			run, err = s.eventStore.GetRun(id)
+			require.NoError(t, err)
+			require.Equal(t, StatusDenied, run.Status)
+			require.Nil(t, run.Review)
+			require.NotNil(t, run.EndTime)
+			require.NotContains(t, fmt.Sprint(run), reviewer)
+			require.NotContains(t, fmt.Sprint(run), pause.PauseID)
+			if capacity == 0 {
+				require.True(t, run.Truncated)
+				require.Empty(t, run.Events)
+			} else {
+				denials, err := s.eventStore.Query(id, EventFilter{Types: []EventType{EventReviewDenied}})
+				require.NoError(t, err)
+				require.Len(t, denials, 1)
+			}
+		})
+	}
+}
+
+func TestReviewEventFields(t *testing.T) {
+	for _, typ := range []event.Type{event.EventReviewDenied, event.EventReconciliationRequired, event.EventReviewClosed} {
+		e := event.Event{Type: typ, Node: "private-node", Error: "private-error", Data: map[string]any{
+			"phase": "before", "count": 2, "user": "private-user", "case": "private-case", "tool_result": "private-receipt",
+		}}
+		got := ConvertGraphEvent(e, "job")
+		require.Equal(t, map[string]any{"phase": "before", "count": 2}, got.Payload.Metadata)
+		require.NotContains(t, fmt.Sprint(got), "private")
+	}
+}
+
+func TestReviewRunSummary(t *testing.T) {
+	s, err := NewServer(Config{})
+	require.NoError(t, err)
+	require.NoError(t, s.eventStore.Append(ExecutionEvent{RunID: "job", Type: EventToolStart,
+		Payload: EventPayload{ToolArgs: map[string]any{"arg": "private-argument"}}}))
+	require.NoError(t, s.eventStore.Append(ExecutionEvent{RunID: "job", Type: EventReviewDenied}))
+	get := func(path string) string {
+		t.Helper()
+		out := httptest.NewRecorder()
+		s.httpServer.Handler.ServeHTTP(out, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusOK, out.Code)
+		return out.Body.String()
+	}
+	summary := get("/api/runs")
+	require.Contains(t, summary, "denied")
+	require.NotContains(t, summary, "private-argument")
+	require.Contains(t, get("/api/runs/job"), "private-argument")
+}
+
+func TestReviewOutcomes(t *testing.T) {
+	for _, capacity := range []int{0, 1, 16} {
+		t.Run(fmt.Sprint(capacity), func(t *testing.T) {
+			s, err := NewServer(Config{})
+			require.NoError(t, err)
+			s.eventStore = NewEventStore(capacity)
+			s.analyticsCollector = NewAnalyticsCollector(s.eventStore)
+			h := NewGraphEventHandler(s, "job")
+			send := func(typ event.Type, attempt uint64) {
+				t.Helper()
+				e := event.Event{Type: typ, RunID: "job", Attempt: attempt, Timestamp: time.Unix(int64(attempt), 0)}
+				e.Data = map[string]any{"phase": "before", "count": 2, "durable": true}
+				require.NoError(t, h.HandleEvent(t.Context(), e))
+			}
+			check := func(status RunStatus, ended bool) {
+				t.Helper()
+				run, err := s.eventStore.GetRun("job")
+				require.NoError(t, err)
+				require.Equal(t, status, run.Status)
+				require.Equal(t, ended, run.EndTime != nil)
+				require.Equal(t, status == StatusPaused, run.Review != nil)
+				for _, path := range []string{"state", "analytics"} {
+					req := httptest.NewRequest(http.MethodGet, "/api/runs/job/"+path, nil)
+					out := httptest.NewRecorder()
+					s.httpServer.Handler.ServeHTTP(out, req)
+					require.Equal(t, http.StatusOK, out.Code, out.Body.String())
+					var body map[string]any
+					require.NoError(t, json.Unmarshal(out.Body.Bytes(), &body))
+					require.Equal(t, string(status), body["status"])
+					if path == "state" {
+						require.Equal(t, string(status), body["state"])
+					}
+				}
+			}
+			send(event.EventInterrupt, 1)
+			check(StatusPaused, false)
+			send(event.EventResume, 2)
+			send(event.EventReconciliationRequired, 2)
+			send(event.EventGraphError, 2)
+			s.finishAttempt("job", StatusFailed)
+			check(StatusReconciliationRequired, false)
+			send(event.EventReviewClosed, 3)
+			send(event.EventGraphComplete, 2)
+			s.finishAttempt("job", StatusCompleted)
+			check(StatusClosed, true)
+		})
 	}
 }
 

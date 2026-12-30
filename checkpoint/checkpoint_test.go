@@ -42,7 +42,7 @@ func TestCheckpointFormat(t *testing.T) {
 	var decoded Checkpoint
 	assert.NoError(t, json.Unmarshal(data, &decoded))
 	assert.Equal(t, source, decoded)
-	for _, legacy := range []string{`{}`, `{"format":1}`, `{"format":3}`} {
+	for _, legacy := range []string{`{}`, `{"format":1}`, `{"format":2}`, `{"format":4}`} {
 		assert.ErrorContains(t, json.Unmarshal([]byte(legacy), &decoded), "unsupported checkpoint format")
 		assert.Equal(t, source, decoded)
 	}

@@ -2,6 +2,7 @@ package retrieval
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/hupe1980/agentmesh/embedding"
@@ -95,4 +96,43 @@ func mustEmbed(e embedding.Embedder, text string) embedding.Vector {
 		panic(err)
 	}
 	return vec
+}
+
+type sourceStore struct {
+	vectorstore.VectorStore
+	docs []vectorstore.Document
+}
+
+func (s sourceStore) Search(context.Context, embedding.Vector, vectorstore.SearchOptions) ([]vectorstore.Document, error) {
+	return s.docs, nil
+}
+
+func (s sourceStore) SearchHybrid(context.Context, string, embedding.Vector, vectorstore.HybridSearchOptions) ([]vectorstore.Document, error) {
+	return s.docs, nil
+}
+
+func TestSourceIdentity(t *testing.T) {
+	store := sourceStore{docs: []vectorstore.Document{
+		{ID: "b", Content: "same", Score: -1},
+		{ID: "a", Content: "same", Score: -1},
+		{ID: "b", Content: "same", Score: -1},
+		{Content: "same", Score: -1, Metadata: map[string]any{"id": "untrusted"}},
+	}}
+	embedder := &mockHybridEmbedder{}
+	paths := []Retriever{NewVectorStoreRetriever(store, embedder), NewHybridVectorStoreRetriever(store, embedder)}
+	merged := NewMergerRetriever(paths)
+	ranked := NewRerankedRetriever(merged, NewBoostReranker("unknown", nil, 1), 0)
+	docs, err := ranked.Retrieve(t.Context(), "query")
+	require.NoError(t, err)
+	require.Len(t, docs, 2*len(store.docs))
+	for i, doc := range docs {
+		want := store.docs[i%len(store.docs)]
+		require.Equal(t, Document{ID: want.ID, PageContent: want.Content, Score: want.Score, Metadata: want.Metadata}, doc)
+	}
+	store.docs[1].Score = math.NaN()
+	for _, path := range paths {
+		docs, err := path.Retrieve(t.Context(), "query")
+		require.ErrorContains(t, err, "non-finite")
+		require.Nil(t, docs)
+	}
 }

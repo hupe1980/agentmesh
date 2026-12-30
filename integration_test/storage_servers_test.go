@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net"
 	"net/netip"
@@ -18,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/hupe1980/agentmesh/checkpoint"
 	ddb "github.com/hupe1980/agentmesh/checkpoint/dynamodb"
+	sqlcp "github.com/hupe1980/agentmesh/checkpoint/sql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
@@ -51,7 +53,9 @@ func testSQLServer(t *testing.T, image string, port string, driver string, env m
 	require.NoError(t, err)
 	addr, err := c.PortEndpoint(ctx, port, "")
 	require.NoError(t, err)
-	storageContract(t, sqlStore(t, driver, dsn(addr)))
+	open := sqlStore(t, driver, dsn(addr))
+	storageContract(t, open)
+	t.Run("TestDeniedStore", func(t *testing.T) { checkDeniedStores(t, open) })
 }
 
 func testDynamoDBLocal(t *testing.T) {
@@ -78,6 +82,7 @@ func testDynamoDBLocal(t *testing.T) {
 	require.NoError(t, dynamodb.NewTableExistsWaiter(client()).Wait(ctx, &dynamodb.DescribeTableInput{TableName: aws.String("agentmesh-checkpoints")}, time.Minute))
 	open := func() checkpoint.Checkpointer { return ddb.NewCheckpointer(client()) }
 	storageContract(t, open)
+	t.Run("TestDeniedStore", func(t *testing.T) { checkDeniedStores(t, open) })
 	// Force a Query and Scan to cross DynamoDB's 1 MiB page boundary.
 	s := open()
 	for i := int64(1); i <= 6; i++ {
@@ -104,4 +109,58 @@ func loopbackPort(port string) testcontainers.CustomizeRequestOption {
 	return testcontainers.WithHostConfigModifier(func(cfg *container.HostConfig) {
 		cfg.PortBindings = network.PortMap{network.MustParsePort(port): {{HostIP: netip.MustParseAddr("127.0.0.1")}}}
 	})
+}
+
+func TestPendingIndexCancel(t *testing.T) {
+	ctx := t.Context()
+	password := uuid.NewString()
+	const port = "5432/tcp"
+	dsn := func(host string, p network.Port) string {
+		return fmt.Sprintf("postgres://postgres:%s@%s/postgres?sslmode=disable", password, net.JoinHostPort(host, p.Port()))
+	}
+	c, err := testcontainers.Run(ctx, "postgres:17-alpine", testcontainers.WithExposedPorts(port), loopbackPort(port), testcontainers.WithEnv(map[string]string{"POSTGRES_PASSWORD": password}), testcontainers.WithWaitStrategy(wait.ForSQL(port, "pgx", dsn)))
+	testcontainers.CleanupContainer(t, c)
+	require.NoError(t, err)
+	host, err := c.Host(ctx)
+	require.NoError(t, err)
+	p, err := c.MappedPort(ctx, port)
+	require.NoError(t, err)
+	db, err := sql.Open("pgx", dsn(host, p))
+	require.NoError(t, err)
+	defer db.Close()
+	for _, suffix := range []string{"a", "b"} {
+		name := strings.Repeat("t", 62) + suffix
+		s, err := sqlcp.NewPostgreSQLCheckpointer(ctx, db, sqlcp.WithTableName(name))
+		require.NoError(t, err)
+		cp := &checkpoint.Checkpoint{RunID: "old", Superstep: 1, Committed: true, PausedNodes: []string{"review"}}
+		require.NoError(t, s.Save(ctx, cp))
+		require.NoError(t, s.Save(ctx, &checkpoint.Checkpoint{RunID: "old", Superstep: 2, Committed: true, Finished: true}))
+		cp.RunID = suffix
+		require.NoError(t, s.Save(ctx, cp))
+		before, err := s.ListPendingApprovals(ctx)
+		require.NoError(t, err)
+		require.Len(t, before, 1)
+		require.NoError(t, s.EnsurePendingIndex(ctx))
+		require.NoError(t, s.EnsurePendingIndex(ctx))
+		canceled, stop := context.WithCancel(ctx)
+		stop()
+		require.ErrorIs(t, s.EnsurePendingIndex(canceled), context.Canceled)
+		t.Run(suffix, func(t *testing.T) {
+			for i := range 4 {
+				t.Run(fmt.Sprintf("reader-%d", i), func(t *testing.T) {
+					t.Parallel()
+					after, err := s.ListPendingApprovals(ctx)
+					require.NoError(t, err)
+					require.Equal(t, before, after)
+				})
+			}
+		})
+		var index string
+		require.NoError(t, db.QueryRow("SELECT indexname FROM pg_indexes WHERE tablename=$1 AND indexdef LIKE '%WHERE pending'", name).Scan(&index))
+		_, err = db.Exec("DROP INDEX " + index)
+		require.NoError(t, err)
+		_, err = db.Exec("CREATE INDEX " + index + " ON " + name + "(run_id) WHERE pending")
+		require.NoError(t, err)
+		require.ErrorIs(t, s.EnsurePendingIndex(ctx), sqlcp.ErrPendingIndexConflict)
+	}
 }

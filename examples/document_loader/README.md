@@ -1,13 +1,15 @@
-# Load and split documents
+# Highlight a clause after reopening Vecgo
 
-Compare strings and readers as document sources. The splitter produces overlapping
-chunks and the pipeline indexes them with a mock embedder. Inspect metadata and chunk
-boundaries. Mock scores do not measure relevance.
-
-Run from the repository root.
+Run from the repository root. The example uses a temporary directory, a local test embedder and a scripted selector.
 
 ```sh
 go run ./examples/document_loader
 ```
 
-[Source](main.go) · [Guide](../../site/content/docs/vectorstore.md)
+```text
+R2 [66,89) "By mail within 14 days."
+```
+
+`loader.IndexRevision` records the start and end of each passage in the original UTF-8 text. After reopening Vecgo, the example checks every staged passage against that manifest before searching. Adding the passage start to the quote offsets gives the range shown above.
+
+[Source](main.go) · [Index a revision](../../site/content/docs/vectorstore.md#index-an-immutable-revision)

@@ -27,6 +27,21 @@ if err := index.AddTexts(ctx, texts, metadata); err != nil {
 matches, err := index.SearchText(ctx, query, vectorstore.SearchOptions{K: 3})
 ```
 
+### Validate local vectors
+
+The in-memory store sets the width of each namespace on its first successful
+nonempty write. Removing its last document releases that width. Every vector
+in a batch must have the same positive width and finite coordinates, even
+when a duplicate ID would be skipped. One invalid vector rejects the whole
+batch. Use the same embedding model to write and query each namespace.
+
+Cosine needs a nonzero vector. In particular, the local test embedder returns
+a zero vector for empty text. Dot product and Euclidean distance allow zero
+vectors. A valid orthogonal cosine match scores zero and qualifies at the
+default threshold. Search checks the query even if no record matches the
+filter. A nonfinite threshold, unsupported metric or unusable vector returns
+an error matching `vsmemory.ErrInvalidInput`.
+
 ## Keep searches scoped
 
 Choose the namespace after authorizing the caller. Use it for every write,
@@ -37,6 +52,29 @@ selects only the default partition. IDs are unique within each partition.
 for a nonempty list. Empty field names, duplicate conditions on a field and
 nonfinite values fail validation. An empty filter matches the whole partition.
 Check errors before using results. Never retry by dropping a rejected predicate.
+
+## Index an immutable revision
+
+Run `go run github.com/hupe1980/agentmesh/examples/document_loader@v0.3.0`. The [example](https://github.com/hupe1980/agentmesh/tree/v0.3.0/examples/document_loader/) reopens Vecgo and verifies the entire staged namespace before exposing it to a reader.
+
+```go
+dst := vectorstore.NewEmbeddingStore(store, embedder)
+rev := loader.Revision{ID: "R2", Text: text}
+parts, err := loader.IndexRevision(ctx, dst, rev, loader.IndexOptions{
+    Namespace: staging, ChunkBytes: 2048, BatchSize: 16,
+})
+if err != nil {
+    return err
+}
+```
+
+Choose a fresh private namespace and a new ID whenever the text changes. Use 1–96 ASCII letters, digits, underscores or hyphens for the revision ID and up to 128 for the namespace. Each revision holds up to 4 MiB of nonblank UTF-8 text and 4,096 windows. Choose 64–16,384 bytes per window and 1–128 passages per batch. Blank windows are skipped. The embedder must produce finite, nonzero cosine vectors of the declared dimension.
+
+Keep `parts` with the immutable source. Resolve a quote’s ID in that manifest, verify the passage bytes and check its local bounds. The original range is `[part.Start+q.Start, part.Start+q.End)`. Never infer the passage by searching for the first matching sentence.
+
+A failed batch can leave earlier writes visible. Keep the previous scope active, retry in a fresh one and switch only after checking the new rows. Both memory and Vecgo expose `ScanNamespace`. The host controls access and retires old data.
+
+Use the same embedding model, revision and dimensions for indexing and queries. If you change how vectors are generated, rebuild from the source text in a fresh directory.
 
 ## Choose a backend
 
@@ -69,8 +107,8 @@ for each index, metric and encoder.
 
 ## Reopen a local Vecgo index
 
-The [Vecgo example](https://github.com/hupe1980/agentmesh/tree/v0.2.0/examples/vecgo/)
-uses two fixed vectors and a temporary directory. Run `go run github.com/hupe1980/agentmesh/examples/vecgo@v0.2.0`. It reopens the index and prints
+The [Vecgo example](https://github.com/hupe1980/agentmesh/tree/v0.3.0/examples/vecgo/)
+uses two fixed vectors and a temporary directory. Run `go run github.com/hupe1980/agentmesh/examples/vecgo@v0.3.0`. It reopens the index and prints
 `guide-7 (0.60) Commit before reporting success.` The closer passage has a
 different topic, so it cannot take the only result slot.
 
@@ -140,7 +178,10 @@ to measure 1,000 and 100,000 rows with 32 coordinates.
 Namespaces do not enforce permissions. Authorize access in the host and protect
 the directory and its backups. The files are plaintext. Vecgo retains historical
 versions by default, including replaced and deleted documents. The adapter
-does not provide physical erasure, hybrid search or full-session memory operations.
+supports [conversation history](@/docs/memory.md#reopen-a-vecgo-session)
+through `ScanNamespace` and `ClearNamespace`. Clearing one namespace removes
+its current records logically. It cannot guarantee physical erasure. Hybrid
+search remains unsupported.
 
 ## Connect retrieval
 
@@ -148,3 +189,36 @@ does not provide physical erasure, hybrid search or full-session memory operatio
 adapts the default partition for `agent.NewRAG`. For a named partition, also
 pass `retrieval.WithNamespace(ns)`. [Conversation
 memory](@/docs/memory.md) has additional requirements for full-session operations.
+
+Dense and hybrid retrievers copy the vector record ID into `retrieval.Document.ID`.
+Use keyed literals such as `retrieval.Document{ID: "guide-7", PageContent: text}`.
+An empty ID means the source has no identifier. Merging keeps retriever order
+and preserves repeated IDs. Qualify IDs before combining stores if you need
+to resolve them later. [Inspect the passages supplied to an answer](@/docs/agents.md#inspect-sources).
+
+### Rank results with a time policy
+
+Use `retrieval.NewScoreReranker` to choose a clock, units and a policy for
+missing dates. This example rejects missing or malformed dates and subtracts
+0.02 per elapsed day. Future dates get no bonus. Subtraction also lowers
+negative scores.
+
+```go
+now := time.Now() // capture once for this search
+ranker := retrieval.NewScoreReranker(func(_ context.Context, _ string, d retrieval.Document) (float64, error) {
+    stamp, _ := d.Metadata["published"].(string)
+    published, err := time.Parse(time.RFC3339, stamp)
+    if err != nil {
+        return 0, errors.New("invalid publication date")
+    }
+    days := max(0, now.Sub(published).Hours()/24)
+    return d.Score - 0.02*days, nil
+})
+ranked := retrieval.NewRerankedRetriever(retriever, ranker, 3)
+hits, err := ranked.Retrieve(ctx, query)
+```
+
+The built-in score and boost rerankers require finite scores and preserve
+input order on ties. A metadata boost requires a comparable field value.
+Lists and maps return an error. Missing, null and unmatched fields use the
+default multiplier, which defaults to 1 when configured as zero.
